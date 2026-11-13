@@ -30,6 +30,10 @@ from .shell import (
     ShellSession,
 )
 from .streaming import iter_events
+from .workload_identity_credentials import _install_workload_identity_credentials
+
+# Inert until a request carries a workload identity context; does nothing outside AgentCore Runtime.
+_install_workload_identity_credentials()
 
 __all__ = [
     "WaitConfig",

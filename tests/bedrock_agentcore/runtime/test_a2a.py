@@ -32,7 +32,7 @@ from bedrock_agentcore.runtime.a2a import (
     serve_a2a,
 )
 from bedrock_agentcore.runtime.context import BedrockAgentCoreContext
-from bedrock_agentcore.runtime.models import PingStatus
+from bedrock_agentcore.runtime.models import WORKLOAD_IDENTITY_CONTEXT_HEADER, PingStatus
 
 
 class _EchoExecutor(AgentExecutor):
@@ -496,6 +496,48 @@ class TestBedrockCallContextBuilder:
             assert result.state["session_id"] == "sess-only"
             assert "workload_access_token" not in result.state
             assert "oauth2_callback_url" not in result.state
+
+        self._run_in_isolated_context(_test)
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [WORKLOAD_IDENTITY_CONTEXT_HEADER, WORKLOAD_IDENTITY_CONTEXT_HEADER.lower()],
+        ids=["mixed-case", "lowercase"],
+    )
+    def test_workload_identity_context_header_excluded_from_state(self, header_name):
+        """The workload identity context header is captured but not exposed in state["headers"]."""
+
+        def _test():
+            from starlette.requests import Request
+
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/",
+                "headers": [
+                    (b"x-amzn-bedrock-agentcore-runtime-session-id", b"sess-wic"),
+                    (header_name.encode(), b"ctx-1"),
+                    (b"x-api-key", b"my-key"),
+                    (b"authorization", b"Bearer test-token"),
+                ],
+                "query_string": b"",
+            }
+            request = Request(scope)
+            builder = BedrockCallContextBuilder()
+            with patch("bedrock_agentcore.runtime.a2a._capture_workload_identity_context") as capture:
+                result = builder.build(request)
+
+            # Context is still passed to capture with the full request headers
+            headers, session_id = capture.call_args[0]
+            assert [v for k, v in headers.items() if k.lower() == WORKLOAD_IDENTITY_CONTEXT_HEADER.lower()] == ["ctx-1"]
+            assert session_id == "sess-wic"
+
+            # Header is absent from state, other headers are kept
+            state_headers = result.state["headers"]
+            assert not any(k.lower() == WORKLOAD_IDENTITY_CONTEXT_HEADER.lower() for k in state_headers)
+            assert state_headers["x-amzn-bedrock-agentcore-runtime-session-id"] == "sess-wic"
+            assert state_headers["x-api-key"] == "my-key"
+            assert state_headers["authorization"] == "Bearer test-token"
 
         self._run_in_isolated_context(_test)
 

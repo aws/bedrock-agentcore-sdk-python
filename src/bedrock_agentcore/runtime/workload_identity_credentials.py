@@ -1,0 +1,739 @@
+"""Workload identity credentials for agents on AgentCore Runtime.
+
+On AgentCore Runtime, every request to the agent carries an encrypted workload
+identity context in the ``X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context``
+header. The agent exchanges it, signing with its execution role credentials, for
+execution role credentials decorated with the agent's workload identity
+(``GetIAMWorkloadIdentityCredentials``).
+
+This module makes the AWS SDK calls an agent makes use those credentials without
+code changes:
+
+* In process, a botocore credential provider is placed just ahead of the instance
+  metadata provider (``iam-role``) in every credential chain botocore builds. It
+  returns one process-wide refreshable credentials object, so clients and sessions
+  created at any time share the same credentials. Credentials that the application
+  configures itself (keys passed to a client, environment variables, profiles,
+  container credentials) keep taking precedence.
+* For other processes, a loopback credentials endpoint serves the same credentials
+  in the container credentials format. See ``credentials_endpoint``.
+
+Nothing changes until a request carries the header. Until then the provider serves
+the execution role credentials, as the instance metadata provider would. Execution
+role credentials are read from the instance metadata service again for each new
+session, and the first request of each new session switches the shared credentials
+to that session's credentials on their next use. Once the header has been seen, a
+failure to obtain decorated credentials is raised rather than answered with the
+execution role credentials.
+
+Importing this module has no side effects. ``_install_workload_identity_credentials``
+installs the hook; it does nothing outside AgentCore Runtime and makes no network
+calls.
+"""
+
+import datetime
+import functools
+import inspect
+import json
+import logging
+import os
+import random
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+
+import botocore
+import botocore.credentials
+import botocore.session
+import urllib3
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import CredentialProvider, Credentials, ReadOnlyCredentials, RefreshableCredentials
+from botocore.exceptions import CredentialRetrievalError
+from botocore.utils import parse_timestamp
+
+from .._utils.endpoints import get_data_plane_endpoint, validate_region
+from .._utils.user_agent import build_user_agent_suffix
+from .credentials_endpoint import CredentialsEndpoint
+from .models import AGENTCORE_RUNTIME_EXECUTION_ENV, WORKLOAD_IDENTITY_CONTEXT_HEADER
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_METHOD = "agentcore-workload-identity"
+PROVIDER_CANONICAL_NAME = "AgentCoreWorkloadIdentity"
+_INSTANCE_METADATA_METHOD = "iam-role"
+_CONTAINER_METHOD = "container-role"
+
+_SIGNING_NAME = "bedrock-agentcore"
+_OPERATION_PATH = "/identities/GetIAMWorkloadIdentityCredentials"
+_UNKNOWN_OPERATION = "UnknownOperationException"
+
+# botocore versions this integration has been tested with: [minimum, maximum).
+_MIN_BOTOCORE_VERSION = (1, 33, 2)
+_MAX_BOTOCORE_VERSION = (2, 0, 0)
+
+# Refresh windows of the shared credentials. A refresh is attempted when fewer than
+# ADVISORY seconds remain; callers wait for one when fewer than MANDATORY remain.
+ADVISORY_REFRESH_SECONDS = 15 * 60
+MANDATORY_REFRESH_SECONDS = 10 * 60
+# Execution role credentials served before any request carried a workload identity
+# context are reported with this lifetime, so they are re-read regularly.
+BASE_REPORTED_LIFETIME_SECONDS = ADVISORY_REFRESH_SECONDS + 5 * 60
+# A refresh token this close to its expiry is not used; a new issue is requested instead.
+_REFRESH_TOKEN_EXPIRY_MARGIN_SECONDS = 60
+# Added to the clock of the shared credentials while a new session waits for its
+# credentials, so their next use refreshes them.
+_SWITCH_CLOCK_OFFSET = datetime.timedelta(days=365)
+# How many times a fetch is repeated when a newer session arrives while it is in flight.
+_MAX_SESSION_CATCH_UP = 3
+
+# Retries for throttling, server errors and connection errors.
+_MAX_ATTEMPTS = 4
+_BASE_RETRY_DELAY_SECONDS = 0.2
+_MAX_RETRY_DELAY_SECONDS = 2.0
+_CONNECT_TIMEOUT_SECONDS = 2.0
+_READ_TIMEOUT_SECONDS = 10.0
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _is_agentcore_runtime() -> bool:
+    return os.environ.get("AWS_EXECUTION_ENV") == AGENTCORE_RUNTIME_EXECUTION_ENV
+
+
+def _region() -> Optional[str]:
+    return os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+
+
+# ---------------------------------------------------------------------------
+# Data plane client
+# ---------------------------------------------------------------------------
+
+
+class WorkloadIdentityCredentialsError(Exception):
+    """A ``GetIAMWorkloadIdentityCredentials`` call failed.
+
+    The message carries the HTTP status and error code only, never request or
+    response content.
+    """
+
+    def __init__(self, message: str, status: Optional[int] = None, code: Optional[str] = None) -> None:
+        """Initialize the error."""
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class _InvalidRequestError(WorkloadIdentityCredentialsError):
+    """HTTP 400: the encrypted context or refresh token is invalid or expired."""
+
+
+class _AccessDeniedError(WorkloadIdentityCredentialsError):
+    """HTTP 403."""
+
+
+class _UnknownOperationError(WorkloadIdentityCredentialsError):
+    """The service does not support the operation."""
+
+
+class _RetryableError(WorkloadIdentityCredentialsError):
+    """Throttling, a server error or a connection error."""
+
+
+@dataclass(frozen=True)
+class _IssuedCredentials:
+    access_key: str
+    secret_key: str
+    token: str
+    expiration: datetime.datetime
+    assumed_role_arn: Optional[str]
+    refresh_token: Optional[str]
+    refresh_token_expiration: Optional[datetime.datetime]
+
+    def __repr__(self) -> str:
+        return f"_IssuedCredentials(expiration={self.expiration.isoformat()})"
+
+
+def _parse_time(value: Any) -> datetime.datetime:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
+    if isinstance(value, str):
+        parsed: datetime.datetime = parse_timestamp(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
+    raise ValueError("unsupported timestamp")
+
+
+def _account_id_from_arn(arn: Optional[str]) -> Optional[str]:
+    parts = arn.split(":") if arn else []
+    return parts[4] if len(parts) > 5 and parts[4] else None
+
+
+def _error_code(headers: Mapping[str, str], data: Any) -> Optional[str]:
+    code = headers.get("x-amzn-ErrorType") or headers.get("X-Amzn-ErrorType")
+    if not code and isinstance(data, dict):
+        code = data.get("__type") or data.get("code") or data.get("Code")
+    if not code or not isinstance(code, str):
+        return None
+    return code.split(":", 1)[0].rsplit("#", 1)[-1]
+
+
+class _WorkloadIdentityCredentialsClient:
+    """Calls ``GetIAMWorkloadIdentityCredentials`` on the AgentCore data plane.
+
+    Requests are signed with SigV4 using credentials from ``base_credentials``.
+
+    Args:
+        region: Region of the data plane endpoint.
+        base_credentials: Returns the credentials to sign with.
+        endpoint_url: Data plane endpoint. Defaults to the Region's endpoint, which
+            ``BEDROCK_AGENTCORE_DP_ENDPOINT`` overrides.
+        http: urllib3 pool to send requests with.
+        sleep: Called with the delay between retries.
+    """
+
+    def __init__(
+        self,
+        region: str,
+        base_credentials: Callable[[], ReadOnlyCredentials],
+        endpoint_url: Optional[str] = None,
+        http: Optional[urllib3.PoolManager] = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Initialize the client."""
+        self._region = validate_region(region)
+        self._base_credentials = base_credentials
+        self._url = (endpoint_url or get_data_plane_endpoint(self._region)).rstrip("/") + _OPERATION_PATH
+        self._http = http or urllib3.PoolManager(retries=urllib3.Retry(total=0, redirect=0))
+        self._sleep = sleep
+        self._user_agent = build_user_agent_suffix(feature="workload-identity-credentials")
+
+    def issue(self, encrypted_context: str) -> _IssuedCredentials:
+        """Exchange an encrypted workload identity context for credentials."""
+        return self._call({"mode": {"issue": {"encryptedContext": encrypted_context}}})
+
+    def refresh(self, refresh_token: str) -> _IssuedCredentials:
+        """Exchange a refresh token for new credentials."""
+        return self._call({"mode": {"refresh": {"refreshToken": refresh_token}}})
+
+    def _call(self, body: Dict[str, Any]) -> _IssuedCredentials:
+        payload = json.dumps(body).encode()
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._send(payload)
+            except _RetryableError:
+                if attempt >= _MAX_ATTEMPTS:
+                    raise
+                delay = min(_MAX_RETRY_DELAY_SECONDS, _BASE_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)))
+                self._sleep(delay * (0.5 + random.random() / 2))  # nosec B311 - jitter, not security
+
+    def _send(self, payload: bytes) -> _IssuedCredentials:
+        request = AWSRequest(
+            method="POST",
+            url=self._url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": self._user_agent},
+        )
+        SigV4Auth(self._base_credentials(), _SIGNING_NAME, self._region).add_auth(request)
+        try:
+            response = self._http.request(
+                "POST",
+                self._url,
+                body=payload,
+                headers=dict(request.headers.items()),
+                timeout=urllib3.Timeout(connect=_CONNECT_TIMEOUT_SECONDS, read=_READ_TIMEOUT_SECONDS),
+                retries=False,
+                redirect=False,
+            )
+        except urllib3.exceptions.HTTPError as e:
+            raise _RetryableError(f"GetIAMWorkloadIdentityCredentials request failed: {type(e).__name__}") from None
+
+        try:
+            data = json.loads(response.data) if response.data else {}
+        except ValueError:
+            data = None
+        status = response.status
+        if 200 <= status < 300 and isinstance(data, dict):
+            return self._parse(data)
+
+        code = _error_code(response.headers, data)
+        message = f"GetIAMWorkloadIdentityCredentials failed: HTTP {status}" + (f" ({code})" if code else "")
+        if code == _UNKNOWN_OPERATION:
+            raise _UnknownOperationError(message, status, code)
+        if status == 400:
+            raise _InvalidRequestError(message, status, code)
+        if status == 403:
+            raise _AccessDeniedError(message, status, code)
+        if status == 429 or status >= 500:
+            raise _RetryableError(message, status, code)
+        raise WorkloadIdentityCredentialsError(message, status, code)
+
+    @staticmethod
+    def _parse(data: Dict[str, Any]) -> _IssuedCredentials:
+        try:
+            credentials = data["credentials"]
+            refresh_token_expiration = data.get("refreshTokenExpiration")
+            return _IssuedCredentials(
+                access_key=credentials["accessKeyId"],
+                secret_key=credentials["secretAccessKey"],
+                token=credentials["sessionToken"],
+                expiration=_parse_time(credentials["expiration"]),
+                assumed_role_arn=data.get("assumedRoleArn"),
+                refresh_token=data.get("refreshToken"),
+                refresh_token_expiration=(
+                    _parse_time(refresh_token_expiration) if refresh_token_expiration is not None else None
+                ),
+            )
+        except (KeyError, TypeError, ValueError):
+            raise WorkloadIdentityCredentialsError(
+                "GetIAMWorkloadIdentityCredentials returned an unexpected response"
+            ) from None
+
+
+# ---------------------------------------------------------------------------
+# Shared credentials
+# ---------------------------------------------------------------------------
+
+
+def _original_credential_resolver_factory() -> Callable[..., Any]:
+    factory = botocore.credentials.create_credential_resolver
+    return getattr(factory, "__wrapped__", factory)
+
+
+def _default_base_provider() -> Optional[CredentialProvider]:
+    """Return botocore's instance metadata provider, configured as for a default session."""
+    resolver = _original_credential_resolver_factory()(botocore.session.Session())
+    provider: Optional[CredentialProvider] = resolver.get_provider(_INSTANCE_METADATA_METHOD)
+    return provider
+
+
+_SUPPORTS_ACCOUNT_ID = "account_id" in inspect.signature(RefreshableCredentials.__init__).parameters
+
+
+class _WorkloadIdentityCredentialManager:
+    """Process-wide state: the latest workload identity context and the shared credentials.
+
+    Args:
+        client_factory: Builds the data plane client from a base credentials callable.
+        base_provider_factory: Returns the provider of the execution role credentials.
+        clock: Returns the current time.
+    """
+
+    def __init__(
+        self,
+        client_factory: Optional[Callable[[Callable[[], ReadOnlyCredentials]], Any]] = None,
+        base_provider_factory: Callable[[], Optional[CredentialProvider]] = _default_base_provider,
+        clock: Callable[[], datetime.datetime] = _utc_now,
+    ) -> None:
+        """Initialize the manager."""
+        self._client_factory = client_factory or self._default_client
+        self._base_provider_factory = base_provider_factory
+        self._clock = clock
+
+        # Guards the context fields below. Never held during I/O.
+        self._state_lock = threading.Lock()
+        self._session_id: Optional[str] = None
+        self._session_count = 0  # incremented on each new session; 0 until the first request
+        self._encrypted_context: Optional[str] = None
+        self._generation = 0  # incremented on each new session and on the first context
+        self._served_generation = 0  # generation the shared credentials belong to
+
+        # Single flight: one fetch at a time, process-wide.
+        self._fetch_lock = threading.RLock()
+        self._client: Optional[Any] = None
+        self._base_provider: Optional[CredentialProvider] = None
+        self._base_credentials: Optional[Credentials] = None
+        self._base_session_count = 0  # session the execution role credentials were read in
+        self._refresh_token: Optional[str] = None
+        self._refresh_token_expiration: Optional[datetime.datetime] = None
+        self._disabled = False
+        self._expiry_by_access_key: "OrderedDict[str, datetime.datetime]" = OrderedDict()
+
+        self._credentials_lock = threading.Lock()
+        self._credentials: Optional[RefreshableCredentials] = None
+
+    # -- request side --------------------------------------------------------
+
+    def observe(self, session_id: Optional[str], encrypted_context: Optional[str] = None) -> bool:
+        """Record the session of a request and its context, if any.
+
+        Returns:
+            True if this is the first context seen by the process.
+        """
+        with self._state_lock:
+            first = encrypted_context is not None and self._encrypted_context is None
+            if encrypted_context is not None:
+                self._encrypted_context = encrypted_context
+            new_session = self._session_count == 0 or session_id != self._session_id
+            if new_session:
+                self._session_id = session_id
+                self._session_count += 1
+            if new_session or first:
+                self._generation += 1
+            return first
+
+    @property
+    def has_context(self) -> bool:
+        """Whether a request has carried a workload identity context."""
+        return self._encrypted_context is not None
+
+    @property
+    def disabled(self) -> bool:
+        """Whether decoration was turned off because the service does not support it."""
+        return self._disabled
+
+    # -- credentials side ----------------------------------------------------
+
+    def credentials(self) -> Optional[RefreshableCredentials]:
+        """Return the shared credentials, creating them on first use.
+
+        Returns None when no credentials are available and no request has carried a
+        workload identity context, so the credential chain continues as before.
+
+        Raises:
+            CredentialRetrievalError: If a context has been seen and decorated
+                credentials cannot be obtained.
+        """
+        if self._credentials is not None:
+            return self._credentials
+        with self._credentials_lock:
+            if self._credentials is None:
+                metadata = self._fetch_metadata()
+                if metadata is None:
+                    return None
+                kwargs: Dict[str, Any] = {}
+                if _SUPPORTS_ACCOUNT_ID:
+                    kwargs["account_id"] = metadata.get("account_id")
+                self._credentials = RefreshableCredentials(
+                    access_key=metadata["access_key"],
+                    secret_key=metadata["secret_key"],
+                    token=metadata["token"],
+                    expiry_time=_parse_time(metadata["expiry_time"]),
+                    refresh_using=self._refresh_metadata,
+                    method=PROVIDER_METHOD,
+                    time_fetcher=self._now,
+                    advisory_timeout=ADVISORY_REFRESH_SECONDS,
+                    mandatory_timeout=MANDATORY_REFRESH_SECONDS,
+                    **kwargs,
+                )
+            return self._credentials
+
+    def frozen_credentials(self) -> Tuple[ReadOnlyCredentials, Optional[datetime.datetime]]:
+        """Return a snapshot of the shared credentials and their expiry."""
+        credentials = self.credentials()
+        if credentials is None:
+            raise CredentialRetrievalError(provider=PROVIDER_METHOD, error_msg="No credentials available")
+        frozen = credentials.get_frozen_credentials()
+        return frozen, self._expiry_by_access_key.get(frozen.access_key)
+
+    def _now(self) -> datetime.datetime:
+        """Clock of the shared credentials; runs ahead while a new session waits for credentials."""
+        now = self._clock()
+        if self._generation != self._served_generation:
+            return now + _SWITCH_CLOCK_OFFSET
+        return now
+
+    def _refresh_metadata(self) -> Dict[str, Any]:
+        metadata = self._fetch_metadata()
+        if metadata is None:
+            raise CredentialRetrievalError(provider=PROVIDER_METHOD, error_msg="No credentials available")
+        return metadata
+
+    def _fetch_metadata(self) -> Optional[Dict[str, Any]]:
+        with self._fetch_lock:
+            if self._disabled or not self.has_context:
+                return self._base_metadata()
+            try:
+                return self._decorated_metadata()
+            except _UnknownOperationError:
+                logger.warning("Workload identity credentials are not available; using the execution role credentials")
+                self._disabled = True
+                return self._base_metadata()
+            except CredentialRetrievalError:
+                raise
+            except Exception as e:
+                raise CredentialRetrievalError(
+                    provider=PROVIDER_METHOD, error_msg=f"Could not obtain workload identity credentials: {e}"
+                ) from None
+
+    def _base_metadata(self) -> Optional[Dict[str, Any]]:
+        with self._state_lock:
+            generation = self._generation
+        credentials = self._load_base_credentials()
+        if credentials is None:
+            return None
+        frozen = credentials.get_frozen_credentials()
+        expiry = self._clock() + datetime.timedelta(seconds=BASE_REPORTED_LIFETIME_SECONDS)
+        metadata = self._metadata(frozen.access_key, frozen.secret_key, frozen.token, expiry)
+        metadata["account_id"] = getattr(frozen, "account_id", None)
+        with self._state_lock:
+            self._served_generation = generation
+        return metadata
+
+    def _decorated_metadata(self) -> Dict[str, Any]:
+        for _ in range(_MAX_SESSION_CATCH_UP):
+            with self._state_lock:
+                generation = self._generation
+                encrypted_context = self._encrypted_context
+                new_session = generation != self._served_generation
+            issued = self._obtain(encrypted_context, new_session)
+            with self._state_lock:
+                self._served_generation = generation
+                caught_up = self._generation == generation
+            if caught_up:
+                break
+        metadata = self._metadata(issued.access_key, issued.secret_key, issued.token, issued.expiration)
+        metadata["account_id"] = _account_id_from_arn(issued.assumed_role_arn)
+        return metadata
+
+    def _obtain(self, encrypted_context: Optional[str], new_session: bool) -> _IssuedCredentials:
+        if encrypted_context is None:
+            raise CredentialRetrievalError(provider=PROVIDER_METHOD, error_msg="No workload identity context")
+        client = self._get_client()
+        issued: Optional[_IssuedCredentials] = None
+        if not new_session and self._refresh_token_usable():
+            try:
+                issued = client.refresh(self._refresh_token)
+                logger.debug("Refreshed workload identity credentials")
+            except _InvalidRequestError:
+                logger.debug("Refresh token rejected; requesting new workload identity credentials")
+        if issued is None:
+            issued = client.issue(encrypted_context)
+            logger.debug("Obtained workload identity credentials")
+        if issued.refresh_token:
+            self._refresh_token = issued.refresh_token
+            self._refresh_token_expiration = issued.refresh_token_expiration
+        return issued
+
+    def _refresh_token_usable(self) -> bool:
+        if not self._refresh_token:
+            return False
+        if self._refresh_token_expiration is None:
+            return True
+        margin = datetime.timedelta(seconds=_REFRESH_TOKEN_EXPIRY_MARGIN_SECONDS)
+        return self._clock() < self._refresh_token_expiration - margin
+
+    def _metadata(self, access_key: str, secret_key: str, token: Optional[str], expiry: datetime.datetime) -> Dict:
+        self._expiry_by_access_key[access_key] = expiry
+        self._expiry_by_access_key.move_to_end(access_key)
+        while len(self._expiry_by_access_key) > 4:
+            self._expiry_by_access_key.popitem(last=False)
+        return {"access_key": access_key, "secret_key": secret_key, "token": token, "expiry_time": expiry.isoformat()}
+
+    def _load_base_credentials(self) -> Optional[Credentials]:
+        """Return the execution role credentials, read again for each new session."""
+        with self._fetch_lock:
+            with self._state_lock:
+                session_count = self._session_count
+            if self._base_credentials is None or self._base_session_count != session_count:
+                if self._base_provider is None:
+                    self._base_provider = self._base_provider_factory()
+                if self._base_provider is not None:
+                    self._base_credentials = self._base_provider.load()
+                    self._base_session_count = session_count
+            return self._base_credentials
+
+    def _signing_credentials(self) -> ReadOnlyCredentials:
+        credentials = self._load_base_credentials()
+        if credentials is None:
+            raise CredentialRetrievalError(
+                provider=PROVIDER_METHOD, error_msg="Execution role credentials are not available"
+            )
+        frozen: ReadOnlyCredentials = credentials.get_frozen_credentials()
+        return frozen
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            self._client = self._client_factory(self._signing_credentials)
+        return self._client
+
+    @staticmethod
+    def _default_client(base_credentials: Callable[[], ReadOnlyCredentials]) -> _WorkloadIdentityCredentialsClient:
+        region = _region() or botocore.session.Session().get_config_variable("region")
+        if not region:
+            raise CredentialRetrievalError(provider=PROVIDER_METHOD, error_msg="No AWS Region configured")
+        return _WorkloadIdentityCredentialsClient(region, base_credentials)
+
+
+class WorkloadIdentityCredentialProvider(CredentialProvider):
+    """botocore credential provider that returns the process-wide workload identity credentials."""
+
+    METHOD = PROVIDER_METHOD  # type: ignore[assignment]
+    CANONICAL_NAME = PROVIDER_CANONICAL_NAME  # type: ignore[assignment]
+
+    def __init__(self, manager: _WorkloadIdentityCredentialManager) -> None:
+        """Initialize the provider. Performs no I/O."""
+        super().__init__()
+        self._manager = manager
+
+    def load(self) -> Optional[RefreshableCredentials]:
+        """Return the shared credentials, or None to let the chain continue."""
+        return self._manager.credentials()
+
+
+# ---------------------------------------------------------------------------
+# Process-wide wiring
+# ---------------------------------------------------------------------------
+
+_manager = _WorkloadIdentityCredentialManager()
+_endpoint = CredentialsEndpoint(_manager.frozen_credentials)
+
+_install_lock = threading.Lock()
+_install_done = threading.Event()
+_hook_installed = threading.Event()
+_endpoint_lock = threading.Lock()
+_endpoint_attempted = threading.Event()
+
+
+def _parse_version(version: str) -> Optional[Tuple[int, ...]]:
+    try:
+        return tuple(int(part) for part in version.split(".")[:3])
+    except ValueError:
+        return None
+
+
+def _unsupported_reason() -> Optional[str]:
+    """Return why the in-process hook cannot be installed, or None if it can."""
+    version = _parse_version(botocore.__version__)
+    if version is None or not (_MIN_BOTOCORE_VERSION <= version < _MAX_BOTOCORE_VERSION):
+        return f"botocore {botocore.__version__} is outside the supported range"
+    factory = getattr(botocore.credentials, "create_credential_resolver", None)
+    if not callable(factory):
+        return "botocore.credentials.create_credential_resolver is not available"
+    try:
+        parameters = list(inspect.signature(factory).parameters)
+    except (TypeError, ValueError):
+        return "create_credential_resolver has an unexpected signature"
+    if parameters[:3] != ["session", "cache", "region_name"]:
+        return "create_credential_resolver has an unexpected signature"
+    try:
+        resolver = factory(botocore.session.Session())
+    except Exception as e:
+        return f"the default credential chain could not be built ({type(e).__name__})"
+    try:
+        resolver.get_provider(_INSTANCE_METADATA_METHOD)
+    except Exception as e:
+        return f"the default credential chain has no '{_INSTANCE_METADATA_METHOD}' provider ({type(e).__name__})"
+    if not callable(getattr(resolver, "insert_before", None)):
+        return "the credential resolver does not support insert_before"
+    return None
+
+
+def _insert_provider(resolver: Any) -> None:
+    """Insert the provider ahead of the instance metadata provider, leaving the rest of the chain as is."""
+    try:
+        methods = [provider.METHOD for provider in resolver.providers]
+        if PROVIDER_METHOD in methods or _INSTANCE_METADATA_METHOD not in methods:
+            return
+        # When the container variables point at our own endpoint, serve in-process
+        # clients directly instead of through the endpoint.
+        target = (
+            _CONTAINER_METHOD
+            if _endpoint.owns_container_environment() and _CONTAINER_METHOD in methods
+            else _INSTANCE_METADATA_METHOD
+        )
+        resolver.insert_before(target, WorkloadIdentityCredentialProvider(_manager))
+    except Exception:
+        logger.debug("Could not add the workload identity credential provider; chain left unchanged", exc_info=True)
+
+
+def _wrap_credential_resolver_factory() -> None:
+    original = botocore.credentials.create_credential_resolver
+    if getattr(original, "_bedrock_agentcore_workload_identity", False):
+        return
+
+    @functools.wraps(original)
+    def create_credential_resolver(session: Any, cache: Any = None, region_name: Any = None) -> Any:
+        resolver = original(session, cache=cache, region_name=region_name)
+        _insert_provider(resolver)
+        return resolver
+
+    create_credential_resolver._bedrock_agentcore_workload_identity = True  # type: ignore[attr-defined]
+    botocore.credentials.create_credential_resolver = create_credential_resolver
+
+
+def _unwrap_credential_resolver_factory() -> None:
+    factory = botocore.credentials.create_credential_resolver
+    if getattr(factory, "_bedrock_agentcore_workload_identity", False):
+        botocore.credentials.create_credential_resolver = getattr(factory, "__wrapped__")  # noqa: B009
+
+
+def _self_test() -> None:
+    resolver = botocore.session.Session().get_component("credential_provider")
+    methods = [provider.METHOD for provider in resolver.providers]
+    if PROVIDER_METHOD not in methods or methods.index(PROVIDER_METHOD) > methods.index(_INSTANCE_METADATA_METHOD):
+        raise RuntimeError("provider missing from a new session's credential chain")
+
+
+def _install_workload_identity_credentials() -> None:
+    """Install the in-process credential hook when running on AgentCore Runtime.
+
+    Idempotent and inert: no network calls and no credentials are read. Outside
+    AgentCore Runtime it does nothing. If the hook cannot be installed, a warning is
+    logged once and only the credentials endpoint is used.
+    """
+    if _install_done.is_set() or not _is_agentcore_runtime():
+        return
+    with _install_lock:
+        if _install_done.is_set():
+            return
+        try:
+            _install_hook()
+        finally:
+            # Set only once the outcome is final, so concurrent callers wait for it.
+            _install_done.set()
+
+
+def _install_hook() -> None:
+    reason = _unsupported_reason()
+    if reason is not None:
+        logger.warning("Workload identity credentials will be served by the credentials endpoint only: %s", reason)
+        return
+    try:
+        _wrap_credential_resolver_factory()
+        _self_test()
+    except Exception as e:
+        _unwrap_credential_resolver_factory()
+        logger.warning(
+            "Workload identity credentials will be served by the credentials endpoint only: %s",
+            type(e).__name__,
+        )
+        return
+    _hook_installed.set()
+    logger.debug("Workload identity credential provider installed")
+
+
+def _start_endpoint() -> None:
+    if _endpoint_attempted.is_set():
+        return
+    with _endpoint_lock:
+        if _endpoint_attempted.is_set():
+            return
+        _endpoint_attempted.set()
+        try:
+            _endpoint.start()
+        except Exception as e:
+            logger.warning("Could not start the credentials endpoint: %s", type(e).__name__)
+
+
+def _capture_workload_identity_context(headers: Mapping[str, str], session_id: Optional[str]) -> None:
+    """Record the request's session and workload identity context, if any, for the process.
+
+    Called for every request the app receives. Does nothing outside AgentCore
+    Runtime. The context is never logged.
+    """
+    try:
+        if not _is_agentcore_runtime():
+            return
+        encrypted_context = headers.get(WORKLOAD_IDENTITY_CONTEXT_HEADER) or None
+        _install_workload_identity_credentials()
+        if _manager.observe(session_id, encrypted_context):
+            logger.debug("Workload identity context received; decorating AWS credentials")
+            _start_endpoint()
+    except Exception as e:
+        logger.debug("Could not record the workload identity context: %s", type(e).__name__)

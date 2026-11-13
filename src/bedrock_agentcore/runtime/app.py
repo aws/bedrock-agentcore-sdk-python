@@ -57,6 +57,10 @@ from .models import (
 )
 from .tracing import _ensure_baggage_processor_registered
 from .utils import convert_complex_objects
+from .workload_identity_credentials import (
+    _capture_workload_identity_context,
+    _install_workload_identity_credentials,
+)
 
 # Sentinel so we only parse OTEL_RESOURCE_ATTRIBUTES once per process.
 _UNRESOLVED = object()
@@ -324,6 +328,8 @@ class BedrockAgentCoreApp(Starlette):
         # In the managed runtime ADOT sets up the TracerProvider before __init__ runs,
         # so this call lands on the real provider rather than the no-op default.
         _ensure_baggage_processor_registered()
+        # Backstop for the install done when the runtime package is imported.
+        _install_workload_identity_credentials()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve the app, or answer 503 if a hook has its own port but the hook servers aren't running.
@@ -679,6 +685,7 @@ class BedrockAgentCoreApp(Starlette):
 
             session_id = headers.get(SESSION_HEADER)
             BedrockAgentCoreContext.set_request_context(request_id, session_id)
+            _capture_workload_identity_context(headers, session_id)
 
             agent_identity_token = headers.get(IDENTITY_WAT_HEADER) or headers.get(ACCESS_TOKEN_HEADER)
             if agent_identity_token:

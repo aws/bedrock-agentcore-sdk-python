@@ -35,6 +35,10 @@ from .models import (
     is_forwardable_header,
 )
 from .tracing import _ensure_baggage_processor_registered
+from .workload_identity_credentials import (
+    _capture_workload_identity_context,
+    _install_workload_identity_credentials,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +92,8 @@ class AGUIApp(Starlette):
 
         # Register early so the ASGI entry span (POST /invocations) gets stamped.
         _ensure_baggage_processor_registered()
+        # Backstop for the install done when the runtime package is imported.
+        _install_workload_identity_credentials()
 
     def entrypoint(self, agent_or_func: Any) -> Any:
         """Register the agent handler for both SSE and WebSocket transports.
@@ -162,6 +168,7 @@ class AGUIApp(Starlette):
         request_id = headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         session_id = headers.get(SESSION_HEADER)
         BedrockAgentCoreContext.set_request_context(request_id, session_id)
+        _capture_workload_identity_context(headers, session_id)
 
         workload_access_token = headers.get(ACCESS_TOKEN_HEADER)
         if workload_access_token:
