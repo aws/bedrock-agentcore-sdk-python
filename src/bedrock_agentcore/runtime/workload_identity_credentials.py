@@ -25,9 +25,10 @@ session, and the first request of each new session switches the shared credentia
 to that session's credentials. The app stores the header in
 ``BedrockAgentCoreContext`` and obtains the credentials before it calls the handler,
 off the event loop and only when no valid credentials are cached, so the handler's
-first AWS call already uses them. Once the header has been seen, a failure to obtain
-decorated credentials is raised rather than answered with the execution role
-credentials.
+first AWS call already uses them. A request waits for them for a few seconds at
+most; past that the handler runs and its first AWS call waits instead. Once the
+header has been seen, a failure to obtain decorated credentials is raised rather
+than answered with the execution role credentials.
 
 Where the service does not support the operation, the execution role credentials
 are served and the exchange is tried again after a backoff that grows up to a few
@@ -116,7 +117,10 @@ _MAX_ATTEMPTS = 4
 _BASE_RETRY_DELAY_SECONDS = 0.2
 _MAX_RETRY_DELAY_SECONDS = 2.0
 _CONNECT_TIMEOUT_SECONDS = 2.0
-_READ_TIMEOUT_SECONDS = 10.0
+_READ_TIMEOUT_SECONDS = 5.0
+# How long a request waits for credentials before its handler runs. Past it, the
+# handler runs and its first AWS call waits for the exchange, which fails closed.
+_PREPARE_BUDGET_SECONDS = 5.0
 
 
 def _utc_now() -> datetime.datetime:
@@ -560,7 +564,9 @@ class _WorkloadIdentityCredentialManager:
             _UNAVAILABLE_MAX_BACKOFF_SECONDS,
             max(_UNAVAILABLE_INITIAL_BACKOFF_SECONDS, self._unavailable_backoff * 2),
         )
-        logger.warning(
+        # Warn on the first fallback only; the recovery warns too, see _fetch_metadata.
+        log = logger.warning if self._unavailable_until is None else logger.debug
+        log(
             "Workload identity credentials are not available; using the execution role credentials "
             "and trying again in %d seconds",
             self._unavailable_backoff,
@@ -973,11 +979,22 @@ async def _aprepare_workload_identity_credentials() -> None:
     """Obtain workload identity credentials before the handler runs, without blocking the event loop.
 
     Returns at once when valid credentials are cached, so most requests make no
-    call and do not leave the event loop.
+    call and do not leave the event loop. Waits at most ``_PREPARE_BUDGET_SECONDS``:
+    past it the handler runs while the exchange continues, and the handler's first
+    AWS call waits for it.
     """
     try:
         if not _is_agentcore_runtime() or not _manager.needs_exchange():
             return
     except Exception:
         return
-    await asyncio.to_thread(_prepare_workload_identity_credentials)
+    exchange = asyncio.ensure_future(asyncio.to_thread(_prepare_workload_identity_credentials))
+    # The exchange may finish after the budget; consume its outcome so it is never reported as unretrieved.
+    exchange.add_done_callback(lambda f: f.cancelled() or f.exception())
+    try:
+        await asyncio.wait_for(asyncio.shield(exchange), timeout=_PREPARE_BUDGET_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Workload identity credentials were not obtained within %d seconds; running the handler",
+            _PREPARE_BUDGET_SECONDS,
+        )

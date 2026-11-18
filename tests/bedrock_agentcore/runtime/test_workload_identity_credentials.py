@@ -1197,16 +1197,16 @@ class TestDataPlaneClient:
 
 class TestRequestContextStorage:
     def test_getter_defaults_to_none(self):
-        assert contextvars.Context().run(BedrockAgentCoreContext.get_workload_identity_context) is None
+        assert contextvars.Context().run(BedrockAgentCoreContext._get_workload_identity_context) is None
 
     def test_setter_and_getter_are_scoped_to_the_context(self):
         def _set_and_get(value):
-            BedrockAgentCoreContext.set_workload_identity_context(value)
-            return BedrockAgentCoreContext.get_workload_identity_context()
+            BedrockAgentCoreContext._set_workload_identity_context(value)
+            return BedrockAgentCoreContext._get_workload_identity_context()
 
         assert contextvars.Context().run(_set_and_get, "ctx-1") == "ctx-1"
         assert contextvars.Context().run(_set_and_get, None) is None
-        assert contextvars.Context().run(BedrockAgentCoreContext.get_workload_identity_context) is None
+        assert contextvars.Context().run(BedrockAgentCoreContext._get_workload_identity_context) is None
 
     @pytest.mark.parametrize(
         "header_name", [WORKLOAD_IDENTITY_CONTEXT_HEADER, WORKLOAD_IDENTITY_CONTEXT_HEADER.lower()]
@@ -1229,7 +1229,7 @@ class TestRequestContextStorage:
 
         def _build():
             BedrockAgentCoreApp()._build_request_context(Request(scope))
-            return BedrockAgentCoreContext.get_workload_identity_context()
+            return BedrockAgentCoreContext._get_workload_identity_context()
 
         assert contextvars.Context().run(_build) == "ctx-1"
 
@@ -1237,9 +1237,9 @@ class TestRequestContextStorage:
         scope = {"type": "http", "method": "POST", "path": "/invocations", "headers": [], "query_string": b""}
 
         def _build():
-            BedrockAgentCoreContext.set_workload_identity_context("stale")
+            BedrockAgentCoreContext._set_workload_identity_context("stale")
             BedrockAgentCoreApp()._build_request_context(Request(scope))
-            return BedrockAgentCoreContext.get_workload_identity_context()
+            return BedrockAgentCoreContext._get_workload_identity_context()
 
         assert contextvars.Context().run(_build) is None
 
@@ -1555,7 +1555,7 @@ class TestUnavailableBackoff:
         assert len(messages) == 2
         assert "not available" in messages[0] and "available again" in messages[1]
 
-    def test_backoff_doubles_up_to_cap_and_warns_each_time(self, manager, client, clock, caplog):
+    def test_backoff_doubles_up_to_cap_and_warns_on_first_fallback_only(self, manager, client, clock, caplog):
         manager.observe("s1", "ctx-1")
         client.errors = [_unknown_operation() for _ in range(8)]
         backoffs = []
@@ -1569,9 +1569,23 @@ class TestUnavailableBackoff:
         assert backoffs[4:] == [wic._UNAVAILABLE_MAX_BACKOFF_SECONDS] * 3
         assert len(client.calls) == 8
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 8
-        assert warnings[0].endswith("trying again in 30 seconds")
-        assert warnings[-1].endswith("trying again in 300 seconds")
+        assert warnings == [
+            "Workload identity credentials are not available; using the execution role credentials "
+            "and trying again in 30 seconds"
+        ]
+
+    def test_later_retries_log_delay_at_debug(self, manager, client, clock, caplog):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation() for _ in range(3)]
+        with caplog.at_level(logging.DEBUG, logger=wic.__name__):
+            credentials = manager.credentials()
+            for _ in range(2):
+                clock.advance(manager._unavailable_backoff)
+                credentials.get_frozen_credentials()
+        retries = [r for r in caplog.records if "trying again in" in r.getMessage()]
+        assert [r.levelno for r in retries] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+        assert retries[1].getMessage().endswith("60 seconds")
+        assert retries[2].getMessage().endswith("120 seconds")
 
     def test_backoff_resets_after_recovery(self, manager, client, clock):
         manager.observe("s1", "ctx-1")
@@ -1800,3 +1814,114 @@ class TestUnknownOperationMatching:
         c, _, _ = _client([(400, {"x-amzn-ErrorType": code}, b"{}")])
         with pytest.raises(wic._InvalidRequestError):
             c.issue("ctx")
+
+
+class TestPrepareBudget:
+    def test_read_timeout_fits_the_budget(self):
+        assert wic._CONNECT_TIMEOUT_SECONDS == 2.0
+        assert wic._READ_TIMEOUT_SECONDS == 5.0
+        assert wic._PREPARE_BUDGET_SECONDS == 5.0
+
+    def test_slow_exchange_lets_handler_run_and_first_aws_call_waits(self, runtime, client, monkeypatch, caplog):
+        monkeypatch.setattr(wic, "_PREPARE_BUDGET_SECONDS", 0.05)
+        release = threading.Event()
+        original_issue = client.issue
+
+        def slow_issue(value):
+            assert release.wait(10)
+            return original_issue(value)
+
+        client.issue = slow_issue
+        app = BedrockAgentCoreApp()
+        seen = []
+
+        @app.entrypoint
+        def handler(payload):
+            seen.append(len(client.calls))  # exchange still in flight
+            release.set()
+            seen.append(boto3.Session().get_credentials().get_frozen_credentials().access_key)
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                response = TestClient(app).post(
+                    "/invocations",
+                    json={},
+                    headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"},
+                )
+        assert response.status_code == 200
+        assert seen == [0, "ASIADECORATED1"]
+        assert client.calls == [("issue", "ctx-secret")]
+        assert any("not obtained within" in r.getMessage() for r in caplog.records)
+        assert "ctx-secret" not in caplog.text
+
+    def test_slow_exchange_failure_fails_first_aws_call(self, runtime, client, monkeypatch):
+        monkeypatch.setattr(wic, "_PREPARE_BUDGET_SECONDS", 0.05)
+        release = threading.Event()
+
+        def slow_denied(value):
+            client.calls.append(("issue", value))
+            assert release.wait(10)
+            raise wic._AccessDeniedError("HTTP 403", 403)
+
+        client.issue = slow_denied
+        app = BedrockAgentCoreApp()
+        outcome = []
+
+        @app.entrypoint
+        def handler(payload):
+            release.set()
+            try:
+                boto3.Session().get_credentials().get_frozen_credentials()
+                outcome.append("credentials")
+            except CredentialRetrievalError:
+                outcome.append("raised")
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            TestClient(app).post(
+                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert outcome == ["raised"]
+
+    def test_exchange_within_budget_has_no_warning(self, runtime, caplog):
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            asyncio.run(wic._aprepare_workload_identity_credentials())
+        assert not any("not obtained within" in r.getMessage() for r in caplog.records)
+        assert not runtime.manager.needs_exchange()
+
+
+class TestContextIsNotPublic:
+    def test_no_public_accessors(self):
+        public = [name for name in dir(BedrockAgentCoreContext) if not name.startswith("_")]
+        assert not any("identity_context" in name for name in public)
+
+    def test_not_exported(self):
+        import bedrock_agentcore
+        import bedrock_agentcore.runtime
+
+        for module in (bedrock_agentcore, bedrock_agentcore.runtime):
+            assert not any("identity_context" in name.lower() for name in module.__all__)
+
+    def test_not_in_request_context_headers(self):
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/invocations",
+            "headers": [
+                (WORKLOAD_IDENTITY_CONTEXT_HEADER.lower().encode(), b"ctx-1"),
+                (b"x-amzn-bedrock-agentcore-runtime-custom-thing", b"v"),
+            ],
+            "query_string": b"",
+        }
+
+        def _build():
+            context = BedrockAgentCoreApp()._build_request_context(Request(scope))
+            return context.request_headers, BedrockAgentCoreContext.get_request_headers()
+
+        for headers in contextvars.Context().run(_build):
+            assert headers
+            assert not any(k.lower() == WORKLOAD_IDENTITY_CONTEXT_HEADER.lower() for k in headers)
+            assert "ctx-1" not in headers.values()

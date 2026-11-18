@@ -695,7 +695,7 @@ class BedrockAgentCoreApp(Starlette):
             session_id = headers.get(SESSION_HEADER)
             BedrockAgentCoreContext.set_request_context(request_id, session_id)
             encrypted_context = _read_workload_identity_context(headers)
-            BedrockAgentCoreContext.set_workload_identity_context(encrypted_context)
+            BedrockAgentCoreContext._set_workload_identity_context(encrypted_context)
             _capture_workload_identity_context(encrypted_context, session_id)
 
             agent_identity_token = headers.get(IDENTITY_WAT_HEADER) or headers.get(ACCESS_TOKEN_HEADER)

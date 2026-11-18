@@ -172,7 +172,7 @@ class AGUIApp(Starlette):
         session_id = headers.get(SESSION_HEADER)
         BedrockAgentCoreContext.set_request_context(request_id, session_id)
         encrypted_context = _read_workload_identity_context(headers)
-        BedrockAgentCoreContext.set_workload_identity_context(encrypted_context)
+        BedrockAgentCoreContext._set_workload_identity_context(encrypted_context)
         _capture_workload_identity_context(encrypted_context, session_id)
 
         workload_access_token = headers.get(ACCESS_TOKEN_HEADER)

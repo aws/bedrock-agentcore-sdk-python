@@ -529,7 +529,7 @@ class TestBedrockCallContextBuilder:
 
             # The context is still captured and stored for the SDK
             assert capture.call_args[0] == ("ctx-1", "sess-wic")
-            assert BedrockAgentCoreContext.get_workload_identity_context() == "ctx-1"
+            assert BedrockAgentCoreContext._get_workload_identity_context() == "ctx-1"
 
             # Header is absent from state, other headers are kept
             state_headers = result.state["headers"]

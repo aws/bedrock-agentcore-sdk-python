@@ -60,13 +60,17 @@ class BedrockAgentCoreContext:
             return None
 
     @classmethod
-    def set_workload_identity_context(cls, encrypted_context: Optional[str]) -> None:
-        """Set the encrypted workload identity context of the current request."""
+    def _set_workload_identity_context(cls, encrypted_context: Optional[str]) -> None:
+        """Set the encrypted workload identity context of the current request.
+
+        Internal to the SDK: the value is opaque and only the SDK uses it, so it is
+        not exposed to agent code.
+        """
         cls._workload_identity_context.set(encrypted_context)
 
     @classmethod
-    def get_workload_identity_context(cls) -> Optional[str]:
-        """Get the encrypted workload identity context of the current request, if any."""
+    def _get_workload_identity_context(cls) -> Optional[str]:
+        """Get the encrypted workload identity context of the current request, if any. Internal to the SDK."""
         return cls._workload_identity_context.get()
 
     @classmethod
