@@ -17,7 +17,12 @@ import botocore.credentials
 import botocore.session
 import pytest
 from botocore.credentials import Credentials
-from botocore.exceptions import CredentialRetrievalError
+from botocore.exceptions import (
+    ConnectTimeoutError,
+    CredentialRetrievalError,
+    EndpointConnectionError,
+    ProxyConnectionError,
+)
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -148,7 +153,8 @@ def runtime(monkeypatch, manager, tmp_path):
     monkeypatch.setattr(wic, "_endpoint", endpoint)
     monkeypatch.setattr(wic, "_install_done", threading.Event())
     monkeypatch.setattr(wic, "_hook_installed", threading.Event())
-    monkeypatch.setattr(wic, "_endpoint_attempted", threading.Event())
+    monkeypatch.setattr(wic, "_endpoint_ready", threading.Event())
+    monkeypatch.setattr(wic, "_client_check_done", threading.Event())
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     original = botocore.credentials.create_credential_resolver
     yield SimpleNamespace(manager=manager, endpoint=endpoint)
@@ -221,9 +227,76 @@ class TestHeaderCapture:
         assert not runtime.manager.has_context
         start.assert_not_called()
 
-    def test_capture_errors_are_swallowed(self, runtime):
+    def test_capture_failure_with_context_fails_closed(self, runtime, caplog):
         with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                with pytest.raises(wic.WorkloadIdentityContextError) as excinfo:
+                    wic._capture_workload_identity_context("ctx-secret", "s1")
+        assert "ctx-secret" not in str(excinfo.value)
+        assert any(r.levelno == logging.ERROR for r in caplog.records)
+        assert "ctx-secret" not in caplog.text
+        with pytest.raises(CredentialRetrievalError):
+            runtime.manager.credentials()
+        assert not runtime.manager.needs_exchange()
+
+    def test_capture_failure_fails_existing_credentials_closed(self, runtime, client):
+        with patch.object(runtime.endpoint, "start", return_value=True):
             wic._capture_workload_identity_context("ctx-1", "s1")
+        credentials = runtime.manager.credentials()
+        assert credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
+        with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+            with pytest.raises(wic.WorkloadIdentityContextError):
+                wic._capture_workload_identity_context("ctx-2", "s2")
+        with pytest.raises(CredentialRetrievalError):
+            credentials.get_frozen_credentials()
+
+    def test_next_recorded_context_recovers_from_capture_failure(self, runtime, client):
+        with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+            with pytest.raises(wic.WorkloadIdentityContextError):
+                wic._capture_workload_identity_context("ctx-1", "s1")
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        assert runtime.manager.credentials().get_frozen_credentials().access_key == "ASIADECORATED1"
+
+    def test_capture_failure_without_context_only_warns(self, runtime, caplog):
+        with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                wic._capture_workload_identity_context(None, "s1")
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+        assert runtime.manager.credentials().get_frozen_credentials().access_key == "AKIABASE"
+
+    def test_install_failure_does_not_stop_capture(self, runtime, caplog):
+        with patch.object(wic, "_install_workload_identity_credentials", side_effect=RuntimeError("boom")):
+            with patch.object(runtime.endpoint, "start", return_value=True):
+                with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                    wic._capture_workload_identity_context("ctx-1", "s1")
+        assert runtime.manager.has_context
+        assert any("Could not install" in r.getMessage() for r in caplog.records)
+
+    def test_endpoint_start_failure_fails_request_and_is_retried(self, runtime, caplog):
+        with patch.object(runtime.endpoint, "start", side_effect=OSError("no socket")) as start:
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                with pytest.raises(wic.WorkloadIdentityContextError):
+                    wic._capture_workload_identity_context("ctx-secret", "s1")
+        assert start.call_count == 1
+        assert "ctx-secret" not in caplog.text
+        with patch.object(runtime.endpoint, "start", return_value=True) as start:
+            wic._capture_workload_identity_context("ctx-secret", "s1")
+            wic._capture_workload_identity_context("ctx-secret", "s1")
+        start.assert_called_once()
+
+    def test_endpoint_not_needed_is_not_retried(self, runtime):
+        with patch.object(runtime.endpoint, "start", return_value=False) as start:
+            wic._capture_workload_identity_context("ctx-1", "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        start.assert_called_once()
+
+    def test_capture_outside_runtime_is_a_no_op(self, runtime, monkeypatch):
+        monkeypatch.delenv("AWS_EXECUTION_ENV")
+        with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")) as observe:
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        observe.assert_not_called()
+        assert not runtime.manager._capture_failed
 
     def test_http_invocation_captures_header(self):
         app = BedrockAgentCoreApp()
@@ -691,11 +764,11 @@ class TestSessionScopedBaseCredentials:
         assert [kind for kind, _ in fake.calls] == ["issue", "refresh", "issue"]
         assert base_provider.loads == 3
 
-    def test_disabled_decoration_reads_base_credentials_per_session(self, manager, client, base_provider):
+    def test_unavailable_decoration_reads_base_credentials_per_session(self, manager, client, base_provider):
         manager.observe("a", "ctx-a")
         client.errors = [wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)]
         credentials = manager.credentials()
-        assert manager.disabled
+        assert manager.unavailable
         assert credentials.get_frozen_credentials().access_key == "AKIABASE1"
         manager.observe("b", "ctx-b")
         assert credentials.get_frozen_credentials().access_key == "AKIABASE2"
@@ -779,12 +852,12 @@ class TestErrorsAndFailClosed:
         with pytest.raises(CredentialRetrievalError):
             manager._obtain(None, True)
 
-    def test_unknown_operation_disables_decoration(self, manager, client, caplog):
+    def test_unknown_operation_falls_back_to_base_credentials(self, manager, client, caplog):
         manager.observe("s1", "ctx-1")
         client.errors = [wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)]
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             credentials = manager.credentials()
-        assert manager.disabled
+        assert manager.unavailable
         assert credentials.get_frozen_credentials().access_key == "AKIABASE"
         manager.observe("s2", "ctx-2")
         assert credentials.get_frozen_credentials().access_key == "AKIABASE"
@@ -873,13 +946,13 @@ class FakeHttp:
         self.responses = list(responses)
         self.requests = []
 
-    def request(self, method, url, body=None, headers=None, **kwargs):
-        self.requests.append(SimpleNamespace(method=method, url=url, body=body, headers=headers, kwargs=kwargs))
+    def send(self, request):
+        self.requests.append(request)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
         status, headers, data = response
-        return SimpleNamespace(status=status, headers=headers, data=data)
+        return SimpleNamespace(status_code=status, headers=headers, content=data)
 
 
 def _ok(expiration=1767229200, refresh_expiration="2026-01-01T09:00:00Z"):
@@ -909,7 +982,7 @@ def _client(responses, **kwargs):
         "us-west-2",
         lambda: BASE.get_frozen_credentials(),
         endpoint_url=kwargs.pop("endpoint_url", "https://dp.example.amazonaws.com"),
-        http=http,
+        http_session=http,
         sleep=sleeps.append,
         **kwargs,
     )
@@ -991,12 +1064,88 @@ class TestDataPlaneClient:
         assert len(sleeps) == 2
         assert sleeps[0] <= sleeps[1] * 2
 
-    def test_retries_connection_errors(self):
-        import urllib3
-
-        c, http, sleeps = _client([urllib3.exceptions.NewConnectionError(None, "refused"), _ok()])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            EndpointConnectionError(endpoint_url="https://dp.example.amazonaws.com"),
+            ProxyConnectionError(proxy_url="http://proxy.example.com:3128", error="refused"),
+            ConnectTimeoutError(endpoint_url="https://dp.example.amazonaws.com"),
+        ],
+    )
+    def test_retries_connection_errors(self, error):
+        c, http, sleeps = _client([error, _ok()])
         assert c.issue("ctx").access_key == "ASIAOK"
         assert len(sleeps) == 1
+
+    def test_default_http_session_uses_timeouts_and_environment_proxies(self, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        with patch.object(wic, "URLLib3Session") as session_cls:
+            wic._WorkloadIdentityCredentialsClient(
+                "us-west-2", lambda: BASE.get_frozen_credentials(), endpoint_url="https://dp.example.amazonaws.com"
+            )
+        kwargs = session_cls.call_args.kwargs
+        assert kwargs["proxies"].get("https") == "http://proxy.example.com:3128"
+        assert kwargs["timeout"] == (wic._CONNECT_TIMEOUT_SECONDS, wic._READ_TIMEOUT_SECONDS)
+        assert kwargs["verify"] is True
+
+    def test_no_proxy_bypasses_proxy(self, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.setenv("NO_PROXY", "dp.example.amazonaws.com")
+        with patch.object(wic, "URLLib3Session") as session_cls:
+            wic._WorkloadIdentityCredentialsClient(
+                "us-west-2", lambda: BASE.get_frozen_credentials(), endpoint_url="https://dp.example.amazonaws.com"
+            )
+        assert session_cls.call_args.kwargs["proxies"] == {}
+
+    def test_request_goes_through_proxy(self, monkeypatch):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        c = wic._WorkloadIdentityCredentialsClient(
+            "us-west-2",
+            lambda: BASE.get_frozen_credentials(),
+            endpoint_url="https://dp.example.amazonaws.com",
+            sleep=lambda _: None,
+        )
+        managers = []
+
+        def get_connection_manager(url, proxy_url=None):
+            managers.append(proxy_url)
+            raise ProxyConnectionError(proxy_url=proxy_url, error="refused")
+
+        c._http._get_connection_manager = get_connection_manager
+        with pytest.raises(wic._RetryableError):
+            c.issue("ctx")
+        assert managers == ["http://proxy.example.com:3128"] * wic._MAX_ATTEMPTS
+
+    @pytest.mark.parametrize(
+        "verify,environ,expected",
+        [
+            (None, {}, True),
+            (None, {"REQUESTS_CA_BUNDLE": "/etc/requests-ca.pem"}, "/etc/requests-ca.pem"),
+            ("/etc/aws-ca.pem", {"REQUESTS_CA_BUNDLE": "/etc/requests-ca.pem"}, "/etc/aws-ca.pem"),
+            (False, {}, False),
+        ],
+    )
+    def test_verify_value(self, monkeypatch, verify, environ, expected):
+        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
+        assert wic._verify_value(verify) == expected
+
+    def test_blank_ca_bundle_is_rejected(self):
+        with pytest.raises(wic.WorkloadIdentityCredentialsError):
+            wic._verify_value("  ")
+
+    def test_default_client_uses_aws_ca_bundle(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("AWS_REGION", "us-east-1")
+        monkeypatch.setenv("AWS_CA_BUNDLE", "/etc/aws-ca.pem")
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
+        with patch.object(wic, "URLLib3Session") as session_cls:
+            wic._WorkloadIdentityCredentialManager._default_client(lambda: BASE.get_frozen_credentials())
+        assert session_cls.call_args.kwargs["verify"] == "/etc/aws-ca.pem"
 
     def test_gives_up_after_max_attempts(self):
         c, http, sleeps = _client([(500, {}, b"{}")] * wic._MAX_ATTEMPTS)
@@ -1263,11 +1412,11 @@ class TestExchangeBeforeHandler:
         manager.observe("s2", "ctx-2")
         assert manager.needs_exchange()
 
-    def test_prepare_is_a_no_op_when_disabled(self, manager, client):
+    def test_prepare_does_not_call_during_unavailable_backoff(self, manager, client):
         manager.observe("s1", "ctx-1")
         client.errors = [wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)]
         manager.prepare()
-        assert manager.disabled
+        assert manager.unavailable
         manager.observe("s2", "ctx-2")
         manager.prepare()
         assert len(client.calls) == 1
@@ -1377,3 +1526,277 @@ class TestImportOrderWarning:
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             wic._install_workload_identity_credentials()
         assert self._warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# Operation not supported: fallback and backoff
+# ---------------------------------------------------------------------------
+
+
+def _unknown_operation():
+    return wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)
+
+
+class TestUnavailableBackoff:
+    def test_retries_after_backoff_and_recovers(self, manager, client, clock, caplog):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation()]
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            credentials = manager.credentials()
+            assert credentials.get_frozen_credentials().access_key == "AKIABASE"
+            clock.advance(wic._UNAVAILABLE_INITIAL_BACKOFF_SECONDS - 1)
+            assert credentials.get_frozen_credentials().access_key == "AKIABASE"
+            assert len(client.calls) == 1
+            clock.advance(1)
+            assert credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
+        assert not manager.unavailable
+        assert [kind for kind, _ in client.calls] == ["issue", "issue"]
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(messages) == 2
+        assert "not available" in messages[0] and "available again" in messages[1]
+
+    def test_backoff_doubles_up_to_cap_and_warns_each_time(self, manager, client, clock, caplog):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation() for _ in range(8)]
+        backoffs = []
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            credentials = manager.credentials()
+            for _ in range(7):
+                backoffs.append(manager._unavailable_backoff)
+                clock.advance(manager._unavailable_backoff)
+                assert credentials.get_frozen_credentials().access_key == "AKIABASE"
+        assert backoffs[:4] == [30, 60, 120, 240]
+        assert backoffs[4:] == [wic._UNAVAILABLE_MAX_BACKOFF_SECONDS] * 3
+        assert len(client.calls) == 8
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 8
+        assert warnings[0].endswith("trying again in 30 seconds")
+        assert warnings[-1].endswith("trying again in 300 seconds")
+
+    def test_backoff_resets_after_recovery(self, manager, client, clock):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation(), _unknown_operation()]
+        credentials = manager.credentials()
+        clock.advance(manager._unavailable_backoff)
+        credentials.get_frozen_credentials()
+        assert manager._unavailable_backoff == 60
+        clock.advance(60)
+        assert credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
+        assert manager._unavailable_backoff == 0
+        client.errors = [_unknown_operation()]
+        manager.observe("s2", "ctx-2")
+        credentials.get_frozen_credentials()
+        assert manager._unavailable_backoff == wic._UNAVAILABLE_INITIAL_BACKOFF_SECONDS
+
+    def test_new_session_during_backoff_uses_base_credentials_without_call(self, manager, client):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation()]
+        credentials = manager.credentials()
+        manager.observe("s2", "ctx-2")
+        assert credentials.get_frozen_credentials().access_key == "AKIABASE"
+        assert len(client.calls) == 1
+
+    def test_other_errors_still_fail_closed_after_backoff(self, manager, client, clock):
+        manager.observe("s1", "ctx-1")
+        client.errors = [_unknown_operation(), wic._AccessDeniedError("HTTP 403", 403)]
+        credentials = manager.credentials()
+        clock.advance(wic._UNAVAILABLE_INITIAL_BACKOFF_SECONDS + wic.ADVISORY_REFRESH_SECONDS)
+        with pytest.raises(CredentialRetrievalError):
+            credentials.get_frozen_credentials()
+
+
+# ---------------------------------------------------------------------------
+# Clients created before the hook was installed
+# ---------------------------------------------------------------------------
+
+
+def _session_with_resolved_credentials(method):
+    session = boto3.Session(region_name="eu-west-1")
+    session._session._credentials = Credentials("AKIAEARLY", "earlysecret", "earlytoken", method=method)
+    return session
+
+
+class TestExistingClientsWarning:
+    @staticmethod
+    def _warnings(caplog):
+        return [r for r in caplog.records if r.levelno == logging.WARNING and "services:" in r.getMessage()]
+
+    def test_warns_once_with_services_of_clients_created_before_install(self, runtime, monkeypatch, caplog):
+        session = _session_with_resolved_credentials("iam-role")
+        early = [session.client("sts"), session.client("s3", region_name="us-west-2")]
+        wic._install_workload_identity_credentials()
+        later = boto3.client("sts", region_name="us-west-2")
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._prepare_workload_identity_credentials()
+            wic._prepare_workload_identity_credentials()
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        assert "s3, sts" in warnings[0].getMessage()
+        assert "earlysecret" not in caplog.text
+        assert early and later
+
+    def test_no_warning_when_clients_use_the_provider_or_their_own_credentials(self, runtime, caplog):
+        wic._install_workload_identity_credentials()
+        clients = [
+            boto3.client("sts", region_name="us-west-2"),
+            boto3.client("s3", region_name="us-west-2", aws_access_key_id="AKIAOWN", aws_secret_access_key="own"),
+        ]
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._prepare_workload_identity_credentials()
+        assert self._warnings(caplog) == []
+        assert clients
+
+    def test_no_check_before_any_context(self, runtime):
+        wic._install_workload_identity_credentials()
+        with patch.object(wic, "_services_of_clients_with_execution_role_credentials") as scan:
+            wic._prepare_workload_identity_credentials()
+        scan.assert_not_called()
+        assert not wic._client_check_done.is_set()
+
+    def test_no_check_without_hook(self, runtime):
+        runtime.manager.observe("s1", "ctx-1")
+        with patch.object(wic, "_services_of_clients_with_execution_role_credentials") as scan:
+            wic._warn_about_clients_with_execution_role_credentials()
+        scan.assert_not_called()
+
+    def test_check_never_raises(self, runtime, caplog):
+        wic._install_workload_identity_credentials()
+        with patch.object(wic.gc, "get_objects", side_effect=RuntimeError("boom")):
+            wic._warn_about_clients_with_execution_role_credentials()
+        assert wic._client_check_done.is_set()
+
+
+class TestRequestFailsClosed:
+    HEADERS = {SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"}
+
+    @pytest.fixture
+    def failing_observe(self, runtime):
+        with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+            yield
+
+    def test_http_invocation_returns_500_without_running_handler(self, failing_observe):
+        app = BedrockAgentCoreApp()
+        calls = []
+
+        @app.entrypoint
+        def handler(payload):
+            calls.append(payload)
+            return {"ok": True}
+
+        response = TestClient(app).post("/invocations", json={}, headers=self.HEADERS)
+        assert response.status_code == 500
+        assert "ctx-secret" not in response.text
+        assert calls == []
+
+    def test_next_request_is_served(self, runtime, client):
+        app = BedrockAgentCoreApp()
+
+        @app.entrypoint
+        def handler(payload):
+            return {"key": boto3.Session().get_credentials().get_frozen_credentials().access_key}
+
+        http = TestClient(app)
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
+                assert http.post("/invocations", json={}, headers=self.HEADERS).status_code == 500
+            response = http.post("/invocations", json={}, headers=self.HEADERS)
+        assert response.status_code == 200
+        assert response.json() == {"key": "ASIADECORATED1"}
+
+    def test_websocket_is_closed_without_running_handler(self, failing_observe):
+        from starlette.websockets import WebSocketDisconnect
+
+        app = BedrockAgentCoreApp()
+        calls = []
+
+        @app.websocket
+        async def handler(websocket, context):
+            calls.append(context)
+            await websocket.accept()
+
+        with pytest.raises(WebSocketDisconnect):
+            with TestClient(app).websocket_connect("/ws", headers=self.HEADERS) as ws:
+                ws.receive_text()
+        assert calls == []
+
+    def test_ag_ui_invocation_returns_500(self, failing_observe):
+        from bedrock_agentcore.runtime.ag_ui import AGUIApp
+
+        app = AGUIApp()
+
+        @app.entrypoint
+        async def handler(run_input):
+            if False:
+                yield
+
+        response = TestClient(app).post("/invocations", json={}, headers=self.HEADERS)
+        assert response.status_code == 500
+        assert "ctx-secret" not in response.text
+
+    def test_ag_ui_websocket_is_closed(self, failing_observe):
+        from starlette.websockets import WebSocketDisconnect
+
+        from bedrock_agentcore.runtime.ag_ui import AGUIApp
+
+        app = AGUIApp()
+
+        @app.entrypoint
+        async def handler(run_input):
+            if False:
+                yield
+
+        with pytest.raises(WebSocketDisconnect):
+            with TestClient(app).websocket_connect("/ws", headers=self.HEADERS) as ws:
+                ws.receive_text()
+
+    def test_a2a_context_builder_raises(self, failing_observe):
+        from bedrock_agentcore.runtime.a2a import BedrockCallContextBuilder
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [(k.lower().encode(), v.encode()) for k, v in self.HEADERS.items()],
+            "query_string": b"",
+        }
+        with pytest.raises(wic.WorkloadIdentityContextError):
+            contextvars.Context().run(BedrockCallContextBuilder().build, Request(scope))
+
+    def test_without_context_request_is_served(self, failing_observe):
+        app = BedrockAgentCoreApp()
+
+        @app.entrypoint
+        def handler(payload):
+            return {"ok": True}
+
+        response = TestClient(app).post("/invocations", json={}, headers={SESSION_HEADER: "s1"})
+        assert response.status_code == 200
+
+
+class TestUnknownOperationMatching:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "UnknownOperationException",
+            "UnknownOperationException:http://internal.example/",
+            "example.service#UnknownOperationException",
+            "example.service#UnknownOperationException:http://internal.example/",
+        ],
+    )
+    def test_matches_after_normalizing(self, code):
+        c, _, _ = _client([(400, {"x-amzn-ErrorType": code}, b"{}")])
+        with pytest.raises(wic._UnknownOperationError):
+            c.issue("ctx")
+
+    @pytest.mark.parametrize(
+        "code",
+        ["UnknownOperation", "UnknownOperationExceptionX", "NotUnknownOperationException", "unknownoperationexception"],
+    )
+    def test_similar_codes_do_not_match(self, code):
+        c, _, _ = _client([(400, {"x-amzn-ErrorType": code}, b"{}")])
+        with pytest.raises(wic._InvalidRequestError):
+            c.issue("ctx")

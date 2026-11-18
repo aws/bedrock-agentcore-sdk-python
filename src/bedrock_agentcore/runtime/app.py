@@ -58,6 +58,7 @@ from .models import (
 from .tracing import _ensure_baggage_processor_registered
 from .utils import convert_complex_objects
 from .workload_identity_credentials import (
+    WorkloadIdentityContextError,
     _aprepare_workload_identity_credentials,
     _capture_workload_identity_context,
     _install_workload_identity_credentials,
@@ -250,8 +251,8 @@ class BedrockAgentCoreApp(Starlette):
 
     On AgentCore Runtime, import ``bedrock_agentcore`` before creating boto3 clients, so
     their AWS calls use the execution role credentials decorated with the agent's
-    workload identity. Clients created from a boto3 session whose credentials were
-    already resolved keep the execution role credentials.
+    workload identity. Clients created before the import keep the execution role
+    credentials.
     """
 
     def __init__(
@@ -761,6 +762,9 @@ class BedrockAgentCoreApp(Starlette):
                 request_headers=req_headers,
                 request=request,  # Pass through the Starlette request object
             )
+        except WorkloadIdentityContextError:
+            # Fail the request rather than run it with credentials that are not its own.
+            raise
         except Exception as e:
             self.logger.warning("Failed to build request context: %s: %s", type(e).__name__, e)
             request_id = str(uuid.uuid4())
@@ -823,7 +827,10 @@ class BedrockAgentCoreApp(Starlette):
             return False
 
     async def _handle_invocation(self, request):
-        request_context = self._build_request_context(request)
+        try:
+            request_context = self._build_request_context(request)
+        except WorkloadIdentityContextError as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
         # Exchange the workload identity context, when needed, before the handler's first AWS call.
         await _aprepare_workload_identity_credentials()
 
@@ -951,7 +958,11 @@ class BedrockAgentCoreApp(Starlette):
 
     async def _handle_websocket(self, websocket: WebSocket):
         """Handle WebSocket connections."""
-        request_context = self._build_request_context(websocket)
+        try:
+            request_context = self._build_request_context(websocket)
+        except WorkloadIdentityContextError:
+            await websocket.close(code=1011)
+            return
         await _aprepare_workload_identity_credentials()
 
         try:

@@ -189,7 +189,7 @@ def agentcore_runtime(monkeypatch, tmp_path, fake_imds, fake_data_plane):
     monkeypatch.setattr(wic, "_endpoint", endpoint)
     monkeypatch.setattr(wic, "_install_done", threading.Event())
     monkeypatch.setattr(wic, "_hook_installed", threading.Event())
-    monkeypatch.setattr(wic, "_endpoint_attempted", threading.Event())
+    monkeypatch.setattr(wic, "_endpoint_ready", threading.Event())
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     original = botocore.credentials.create_credential_resolver
     yield endpoint

@@ -29,9 +29,16 @@ first AWS call already uses them. Once the header has been seen, a failure to ob
 decorated credentials is raised rather than answered with the execution role
 credentials.
 
-Clients and sessions whose credentials botocore resolved before the hook was
-installed keep the execution role credentials. Import ``bedrock_agentcore`` before
-creating boto3 clients.
+Where the service does not support the operation, the execution role credentials
+are served and the exchange is tried again after a backoff that grows up to a few
+minutes.
+
+Import ``bedrock_agentcore`` before creating boto3 clients. botocore caches the
+credentials a session resolves, so clients created earlier, and clients created
+later from a boto3 session that had already resolved its credentials, keep the
+execution role credentials. A warning is logged when boto3's default session is in
+that state at install time, and another lists the services of such clients when the
+first context arrives.
 
 Importing this module has no side effects. ``_install_workload_identity_credentials``
 installs the hook; it does nothing outside AgentCore Runtime and makes no network
@@ -41,6 +48,7 @@ calls.
 import asyncio
 import datetime
 import functools
+import gc
 import inspect
 import json
 import logging
@@ -51,17 +59,18 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import botocore
 import botocore.credentials
 import botocore.session
-import urllib3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
+from botocore.client import BaseClient
 from botocore.credentials import CredentialProvider, Credentials, ReadOnlyCredentials, RefreshableCredentials
-from botocore.exceptions import CredentialRetrievalError
-from botocore.utils import parse_timestamp
+from botocore.exceptions import BotoCoreError, CredentialRetrievalError
+from botocore.httpsession import URLLib3Session
+from botocore.utils import get_environ_proxies, parse_timestamp
 
 from .._utils.endpoints import get_data_plane_endpoint, validate_region
 from .._utils.user_agent import build_user_agent_suffix
@@ -95,6 +104,10 @@ _REFRESH_TOKEN_EXPIRY_MARGIN_SECONDS = 60
 # Added to the clock of the shared credentials while a new session waits for its
 # credentials, so their next use refreshes them.
 _SWITCH_CLOCK_OFFSET = datetime.timedelta(days=365)
+# When the service does not support the operation, the execution role credentials are
+# served and the exchange is tried again after this backoff, doubled up to the cap.
+_UNAVAILABLE_INITIAL_BACKOFF_SECONDS = 30
+_UNAVAILABLE_MAX_BACKOFF_SECONDS = 5 * 60
 # How many times a fetch is repeated when a newer session arrives while it is in flight.
 _MAX_SESSION_CATCH_UP = 3
 
@@ -167,6 +180,16 @@ class _IssuedCredentials:
         return f"_IssuedCredentials(expiration={self.expiration.isoformat()})"
 
 
+def _verify_value(verify: Optional[Union[bool, str]]) -> Union[bool, str]:
+    """Resolve certificate verification as botocore does for its clients."""
+    if verify is None:
+        verify = os.environ.get("REQUESTS_CA_BUNDLE", True)
+    if isinstance(verify, str) and not verify.strip():
+        # An empty bundle path would turn verification off.
+        raise WorkloadIdentityCredentialsError("The configured CA bundle is empty")
+    return verify
+
+
 def _parse_time(value: Any) -> datetime.datetime:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
@@ -193,14 +216,22 @@ def _error_code(headers: Mapping[str, str], data: Any) -> Optional[str]:
 class _WorkloadIdentityCredentialsClient:
     """Calls ``GetIAMWorkloadIdentityCredentials`` on the AgentCore data plane.
 
-    Requests are signed with SigV4 using credentials from ``base_credentials``.
+    Requests are signed with SigV4 using credentials from ``base_credentials`` and
+    sent with botocore's HTTP session, so they go through the proxy that
+    ``HTTPS_PROXY``/``HTTP_PROXY`` and ``NO_PROXY`` select and are verified against
+    the same CA bundle as AWS SDK clients. botocore's own retries and redirects are
+    off; this client retries itself.
 
     Args:
         region: Region of the data plane endpoint.
         base_credentials: Returns the credentials to sign with.
         endpoint_url: Data plane endpoint. Defaults to the Region's endpoint, which
             ``BEDROCK_AGENTCORE_DP_ENDPOINT`` overrides.
-        http: urllib3 pool to send requests with.
+        verify: Certificate verification, as for an AWS SDK client: a CA bundle path,
+            or False to turn verification off. Defaults to ``REQUESTS_CA_BUNDLE``,
+            else the default trust store. ``_default_client`` passes the configured
+            ``ca_bundle`` (``AWS_CA_BUNDLE``).
+        http_session: botocore HTTP session to send requests with.
         sleep: Called with the delay between retries.
     """
 
@@ -209,14 +240,19 @@ class _WorkloadIdentityCredentialsClient:
         region: str,
         base_credentials: Callable[[], ReadOnlyCredentials],
         endpoint_url: Optional[str] = None,
-        http: Optional[urllib3.PoolManager] = None,
+        verify: Optional[Union[bool, str]] = None,
+        http_session: Optional[Any] = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """Initialize the client."""
         self._region = validate_region(region)
         self._base_credentials = base_credentials
         self._url = (endpoint_url or get_data_plane_endpoint(self._region)).rstrip("/") + _OPERATION_PATH
-        self._http = http or urllib3.PoolManager(retries=urllib3.Retry(total=0, redirect=0))
+        self._http = http_session or URLLib3Session(
+            verify=_verify_value(verify),
+            proxies=get_environ_proxies(self._url),
+            timeout=(_CONNECT_TIMEOUT_SECONDS, _READ_TIMEOUT_SECONDS),
+        )
         self._sleep = sleep
         self._user_agent = build_user_agent_suffix(feature="workload-identity-credentials")
 
@@ -250,23 +286,15 @@ class _WorkloadIdentityCredentialsClient:
         )
         SigV4Auth(self._base_credentials(), _SIGNING_NAME, self._region).add_auth(request)
         try:
-            response = self._http.request(
-                "POST",
-                self._url,
-                body=payload,
-                headers=dict(request.headers.items()),
-                timeout=urllib3.Timeout(connect=_CONNECT_TIMEOUT_SECONDS, read=_READ_TIMEOUT_SECONDS),
-                retries=False,
-                redirect=False,
-            )
-        except urllib3.exceptions.HTTPError as e:
+            response = self._http.send(request.prepare())
+        except BotoCoreError as e:
             raise _RetryableError(f"GetIAMWorkloadIdentityCredentials request failed: {type(e).__name__}") from None
 
         try:
-            data = json.loads(response.data) if response.data else {}
+            data = json.loads(response.content) if response.content else {}
         except ValueError:
             data = None
-        status = response.status
+        status = response.status_code
         if 200 <= status < 300 and isinstance(data, dict):
             return self._parse(data)
 
@@ -360,7 +388,11 @@ class _WorkloadIdentityCredentialManager:
         self._base_session_count = 0  # session the execution role credentials were read in
         self._refresh_token: Optional[str] = None
         self._refresh_token_expiration: Optional[datetime.datetime] = None
-        self._disabled = False
+        # Set while the service does not support the operation; see _fetch_metadata.
+        self._unavailable_until: Optional[datetime.datetime] = None
+        self._unavailable_backoff = 0.0
+        # Set when a request's context could not be recorded; credentials fail until one is.
+        self._capture_failed = False
         self._expiry_by_access_key: "OrderedDict[str, datetime.datetime]" = OrderedDict()
 
         self._credentials_lock = threading.Lock()
@@ -384,7 +416,19 @@ class _WorkloadIdentityCredentialManager:
                 self._session_count += 1
             if new_session or first:
                 self._generation += 1
+            if encrypted_context is not None:
+                self._capture_failed = False
             return first
+
+    def capture_failed(self) -> None:
+        """Make credential resolution fail until a request's context is recorded.
+
+        Called when a request carried a context that could not be recorded, so its
+        AWS calls fail rather than use credentials that are not its own.
+        """
+        with self._state_lock:
+            self._capture_failed = True
+            self._generation += 1
 
     @property
     def has_context(self) -> bool:
@@ -392,9 +436,9 @@ class _WorkloadIdentityCredentialManager:
         return self._encrypted_context is not None
 
     @property
-    def disabled(self) -> bool:
-        """Whether decoration was turned off because the service does not support it."""
-        return self._disabled
+    def unavailable(self) -> bool:
+        """Whether the execution role credentials are served because the service does not support the operation."""
+        return self._unavailable_until is not None
 
     # -- credentials side ----------------------------------------------------
 
@@ -438,7 +482,7 @@ class _WorkloadIdentityCredentialManager:
         True once a context has been seen and the shared credentials are missing,
         belong to an earlier session or context, or are due for refresh.
         """
-        if self._disabled or not self.has_context:
+        if self._capture_failed or not self.has_context:
             return False
         credentials = self._credentials
         return credentials is None or credentials.refresh_needed()
@@ -481,29 +525,67 @@ class _WorkloadIdentityCredentialManager:
 
     def _fetch_metadata(self) -> Optional[Dict[str, Any]]:
         with self._fetch_lock:
-            if self._disabled or not self.has_context:
+            if self._capture_failed:
+                raise CredentialRetrievalError(
+                    provider=PROVIDER_METHOD, error_msg="The workload identity context of the request was not recorded"
+                )
+            if not self.has_context:
                 return self._base_metadata()
+            if self._unavailable_until is not None and self._clock() < self._unavailable_until:
+                return self._base_metadata(self._unavailable_until)
             try:
-                return self._decorated_metadata()
+                metadata = self._decorated_metadata()
             except _UnknownOperationError:
-                logger.warning("Workload identity credentials are not available; using the execution role credentials")
-                self._disabled = True
-                return self._base_metadata()
+                return self._mark_unavailable()
             except CredentialRetrievalError:
                 raise
             except Exception as e:
                 raise CredentialRetrievalError(
                     provider=PROVIDER_METHOD, error_msg=f"Could not obtain workload identity credentials: {e}"
                 ) from None
+            if self._unavailable_until is not None:
+                logger.warning("Workload identity credentials are available again")
+                self._unavailable_until = None
+                self._unavailable_backoff = 0.0
+            return metadata
 
-    def _base_metadata(self) -> Optional[Dict[str, Any]]:
+    def _mark_unavailable(self) -> Optional[Dict[str, Any]]:
+        """Serve the execution role credentials and try the exchange again after a growing backoff.
+
+        The service answers this way where the operation is not supported, for
+        example where the feature is not enabled; the agent then keeps working with
+        its execution role credentials. Must be called with the fetch lock held.
+        """
+        self._unavailable_backoff = min(
+            _UNAVAILABLE_MAX_BACKOFF_SECONDS,
+            max(_UNAVAILABLE_INITIAL_BACKOFF_SECONDS, self._unavailable_backoff * 2),
+        )
+        logger.warning(
+            "Workload identity credentials are not available; using the execution role credentials "
+            "and trying again in %d seconds",
+            self._unavailable_backoff,
+        )
+        self._unavailable_until = self._clock() + datetime.timedelta(seconds=self._unavailable_backoff)
+        return self._base_metadata(self._unavailable_until)
+
+    def _base_metadata(self, retry_at: Optional[datetime.datetime] = None) -> Optional[Dict[str, Any]]:
+        """Return the execution role credentials as metadata.
+
+        Args:
+            retry_at: When set, the credentials are reported to expire so that they
+                are refreshed from this time on.
+        """
         with self._state_lock:
             generation = self._generation
         credentials = self._load_base_credentials()
         if credentials is None:
             return None
         frozen = credentials.get_frozen_credentials()
-        expiry = self._clock() + datetime.timedelta(seconds=BASE_REPORTED_LIFETIME_SECONDS)
+        if retry_at is not None:
+            # A refresh is attempted once fewer than ADVISORY seconds remain.
+            expiry = retry_at + datetime.timedelta(seconds=ADVISORY_REFRESH_SECONDS - 1)
+        else:
+            expiry = self._clock() + datetime.timedelta(seconds=BASE_REPORTED_LIFETIME_SECONDS)
         metadata = self._metadata(frozen.access_key, frozen.secret_key, frozen.token, expiry)
         metadata["account_id"] = getattr(frozen, "account_id", None)
         with self._state_lock:
@@ -589,10 +671,13 @@ class _WorkloadIdentityCredentialManager:
 
     @staticmethod
     def _default_client(base_credentials: Callable[[], ReadOnlyCredentials]) -> _WorkloadIdentityCredentialsClient:
-        region = _region() or botocore.session.Session().get_config_variable("region")
+        session = botocore.session.Session()
+        region = _region() or session.get_config_variable("region")
         if not region:
             raise CredentialRetrievalError(provider=PROVIDER_METHOD, error_msg="No AWS Region configured")
-        return _WorkloadIdentityCredentialsClient(region, base_credentials)
+        return _WorkloadIdentityCredentialsClient(
+            region, base_credentials, verify=session.get_config_variable("ca_bundle")
+        )
 
 
 class WorkloadIdentityCredentialProvider(CredentialProvider):
@@ -622,7 +707,8 @@ _install_lock = threading.Lock()
 _install_done = threading.Event()
 _hook_installed = threading.Event()
 _endpoint_lock = threading.Lock()
-_endpoint_attempted = threading.Event()
+_endpoint_ready = threading.Event()  # started, or not needed because the application set container credentials
+_client_check_done = threading.Event()
 
 
 def _parse_version(version: str) -> Optional[Tuple[int, ...]]:
@@ -764,17 +850,57 @@ def _warn_if_default_session_resolved() -> None:
     )
 
 
+def _services_of_clients_with_execution_role_credentials() -> List[str]:
+    """Return the services of existing boto3 clients that sign with credentials resolved without the provider."""
+    services = set()
+    for obj in gc.get_objects():
+        if isinstance(obj, BaseClient):
+            credentials = getattr(getattr(obj, "_request_signer", None), "_credentials", None)
+            if getattr(credentials, "method", None) == _INSTANCE_METADATA_METHOD:
+                services.add(obj.meta.service_model.service_name)
+    return sorted(services)
+
+
+def _warn_about_clients_with_execution_role_credentials() -> None:
+    """Warn once if boto3 clients created before the hook was installed sign with the execution role credentials.
+
+    Best effort; never raises. Runs once, off the event loop, when the first
+    context is exchanged.
+    """
+    if _client_check_done.is_set():
+        return
+    try:
+        if not _hook_installed.is_set():
+            return  # checked again on a later request
+        _client_check_done.set()
+        services = _services_of_clients_with_execution_role_credentials()
+        if services:
+            logger.warning(
+                "boto3 clients created before bedrock_agentcore was imported keep using the execution role "
+                "credentials (services: %s). Import bedrock_agentcore before creating boto3 clients.",
+                ", ".join(services),
+            )
+    except Exception as e:
+        logger.debug("Could not check existing boto3 clients: %s", type(e).__name__)
+
+
+class WorkloadIdentityContextError(RuntimeError):
+    """A request carried a workload identity context that could not be put to use.
+
+    The request is failed rather than served with the execution role credentials;
+    the next request tries again. The message never contains the context.
+    """
+
+
 def _start_endpoint() -> None:
-    if _endpoint_attempted.is_set():
+    """Start the credentials endpoint once. Raises on failure, so the next request tries again."""
+    if _endpoint_ready.is_set():
         return
     with _endpoint_lock:
-        if _endpoint_attempted.is_set():
+        if _endpoint_ready.is_set():
             return
-        _endpoint_attempted.set()
-        try:
-            _endpoint.start()
-        except Exception as e:
-            logger.warning("Could not start the credentials endpoint: %s", type(e).__name__)
+        _endpoint.start()
+        _endpoint_ready.set()
 
 
 _WORKLOAD_IDENTITY_CONTEXT_HEADER_LOWER = WORKLOAD_IDENTITY_CONTEXT_HEADER.lower()
@@ -794,17 +920,36 @@ def _capture_workload_identity_context(encrypted_context: Optional[str], session
     Called for every request the app receives, with the value of the workload
     identity context header. Performs no I/O. Does nothing outside AgentCore
     Runtime. The context is never logged.
+
+    Fails closed: if a context is present and cannot be recorded, or the
+    credentials endpoint cannot be started, ``WorkloadIdentityContextError`` is
+    raised so the request fails, and credential resolution fails until a later
+    request's context is recorded.
     """
+    if not _is_agentcore_runtime():
+        return
+    encrypted_context = encrypted_context or None
     try:
-        if not _is_agentcore_runtime():
-            return
-        encrypted_context = encrypted_context or None
         _install_workload_identity_credentials()
-        if _manager.observe(session_id, encrypted_context):
-            logger.debug("Workload identity context received; decorating AWS credentials")
-            _start_endpoint()
     except Exception as e:
-        logger.debug("Could not record the workload identity context: %s", type(e).__name__)
+        logger.warning("Could not install the workload identity credential provider: %s", type(e).__name__)
+    try:
+        first = _manager.observe(session_id, encrypted_context)
+    except Exception as e:
+        if encrypted_context is None:
+            logger.warning("Could not record the session of the request: %s", type(e).__name__)
+            return
+        logger.error("Could not record the workload identity context of the request: %s", type(e).__name__)
+        _manager.capture_failed()
+        raise WorkloadIdentityContextError("Could not record the workload identity context") from None
+    if first:
+        logger.debug("Workload identity context received; decorating AWS credentials")
+    if _manager.has_context:
+        try:
+            _start_endpoint()
+        except Exception as e:
+            logger.error("Could not start the credentials endpoint: %s", type(e).__name__)
+            raise WorkloadIdentityContextError("Could not start the credentials endpoint") from None
 
 
 def _prepare_workload_identity_credentials() -> None:
@@ -814,11 +959,14 @@ def _prepare_workload_identity_credentials() -> None:
     A failure is logged and not raised: the credentials stay unavailable, so AWS
     calls fail rather than use the execution role credentials.
     """
+    if not _is_agentcore_runtime():
+        return
     try:
-        if _is_agentcore_runtime():
-            _manager.prepare()
+        _manager.prepare()
     except Exception as e:
         logger.warning("Could not obtain workload identity credentials before the handler: %s", type(e).__name__)
+    if _manager.has_context:
+        _warn_about_clients_with_execution_role_credentials()
 
 
 async def _aprepare_workload_identity_credentials() -> None:

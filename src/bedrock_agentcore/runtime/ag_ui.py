@@ -36,6 +36,7 @@ from .models import (
 )
 from .tracing import _ensure_baggage_processor_registered
 from .workload_identity_credentials import (
+    WorkloadIdentityContextError,
     _aprepare_workload_identity_credentials,
     _capture_workload_identity_context,
     _install_workload_identity_credentials,
@@ -238,7 +239,10 @@ class AGUIApp(Starlette):
         from ag_ui.core import RunAgentInput, RunErrorEvent
         from ag_ui.encoder import EventEncoder
 
-        request_context = self._build_request_context(request)
+        try:
+            request_context = self._build_request_context(request)
+        except WorkloadIdentityContextError as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
         # Exchange the workload identity context, when needed, before the handler's first AWS call.
         await _aprepare_workload_identity_credentials()
 
@@ -283,7 +287,11 @@ class AGUIApp(Starlette):
         from ag_ui.encoder import EventEncoder
 
         await websocket.accept()
-        request_context = self._build_request_context(websocket)
+        try:
+            request_context = self._build_request_context(websocket)
+        except WorkloadIdentityContextError:
+            await websocket.close(code=1011)
+            return
         await _aprepare_workload_identity_credentials()
 
         if self._handler is None:
