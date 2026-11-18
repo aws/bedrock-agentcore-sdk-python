@@ -29,8 +29,10 @@ from .models import (
 )
 from .tracing import _ensure_baggage_processor_registered
 from .workload_identity_credentials import (
+    _aprepare_workload_identity_credentials,
     _capture_workload_identity_context,
     _install_workload_identity_credentials,
+    _read_workload_identity_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -195,7 +197,9 @@ class BedrockCallContextBuilder:
         request_id = headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         session_id = headers.get(SESSION_HEADER)
         BedrockAgentCoreContext.set_request_context(request_id, session_id)
-        _capture_workload_identity_context(headers, session_id)
+        encrypted_context = _read_workload_identity_context(headers)
+        BedrockAgentCoreContext.set_workload_identity_context(encrypted_context)
+        _capture_workload_identity_context(encrypted_context, session_id)
 
         workload_access_token = headers.get(ACCESS_TOKEN_HEADER)
         if workload_access_token:
@@ -302,6 +306,20 @@ class _PerMessageContextvarsExecutor:
         await self._inner.cancel(context, event_queue)
 
 
+class _WorkloadIdentityReadyExecutor:
+    """Obtains workload identity credentials, when needed, before the wrapped executor runs."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    async def execute(self, context: Any, event_queue: Any) -> None:
+        await _aprepare_workload_identity_credentials()
+        await self._inner.execute(context, event_queue)
+
+    async def cancel(self, context: Any, event_queue: Any) -> None:
+        await self._inner.cancel(context, event_queue)
+
+
 def build_a2a_app(
     executor: Any,
     agent_card: Any = None,
@@ -359,7 +377,7 @@ def build_a2a_app(
         from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 
         http_handler = request_handler_type(
-            agent_executor=_PerMessageContextvarsExecutor(executor),
+            agent_executor=_PerMessageContextvarsExecutor(_WorkloadIdentityReadyExecutor(executor)),
             task_store=task_store,
             agent_card=agent_card,
             request_context_builder=_ContextvarsSnapshotRequestContextBuilder(
@@ -379,7 +397,7 @@ def build_a2a_app(
         a2a_app_type = import_module("a2a.server.apps").A2AStarletteApplication
 
         http_handler = request_handler_type(
-            agent_executor=executor,
+            agent_executor=_WorkloadIdentityReadyExecutor(executor),
             task_store=task_store,
         )
         a2a_app = a2a_app_type(

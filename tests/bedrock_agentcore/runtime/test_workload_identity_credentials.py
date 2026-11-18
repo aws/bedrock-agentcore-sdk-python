@@ -1,9 +1,12 @@
 """Tests for workload identity credentials on AgentCore Runtime."""
 
+import asyncio
+import contextvars
 import datetime
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -19,7 +22,7 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 import bedrock_agentcore.runtime.workload_identity_credentials as wic
-from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from bedrock_agentcore.runtime import BedrockAgentCoreApp, BedrockAgentCoreContext
 from bedrock_agentcore.runtime.credentials_endpoint import (
     FULL_URI_ENV,
     CredentialsEndpoint,
@@ -173,8 +176,8 @@ class TestHeaderCapture:
 
     def test_records_context_and_starts_endpoint_once(self, runtime):
         with patch.object(runtime.endpoint, "start", return_value=True) as start:
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-2"}, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
+            wic._capture_workload_identity_context("ctx-2", "s1")
         assert runtime.manager.has_context
         assert runtime.manager._encrypted_context == "ctx-2"
         assert runtime.manager._generation == 1
@@ -182,21 +185,21 @@ class TestHeaderCapture:
 
     def test_new_session_bumps_generation(self, runtime):
         with patch.object(runtime.endpoint, "start", return_value=True):
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-2"}, "s2")
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-3"}, "s2")
+            wic._capture_workload_identity_context("ctx-1", "s1")
+            wic._capture_workload_identity_context("ctx-2", "s2")
+            wic._capture_workload_identity_context("ctx-3", "s2")
         assert runtime.manager._generation == 2
 
     def test_capture_installs_hook_as_backstop(self, runtime):
         with patch.object(runtime.endpoint, "start", return_value=True):
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
         assert wic._hook_installed.is_set()
 
     def test_records_session_of_requests_without_header(self, runtime):
         with patch.object(runtime.endpoint, "start") as start:
-            wic._capture_workload_identity_context({SESSION_HEADER: "s1"}, "s1")
-            wic._capture_workload_identity_context({SESSION_HEADER: "s1"}, "s1")
-            wic._capture_workload_identity_context({SESSION_HEADER: "s2"}, "s2")
+            wic._capture_workload_identity_context(None, "s1")
+            wic._capture_workload_identity_context(None, "s1")
+            wic._capture_workload_identity_context(None, "s2")
         assert not runtime.manager.has_context
         assert runtime.manager._session_id == "s2"
         assert runtime.manager._generation == 2
@@ -204,8 +207,8 @@ class TestHeaderCapture:
 
     def test_first_header_in_a_known_session_bumps_generation(self, runtime):
         with patch.object(runtime.endpoint, "start", return_value=True) as start:
-            wic._capture_workload_identity_context({SESSION_HEADER: "s1"}, "s1")
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
+            wic._capture_workload_identity_context(None, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
         assert runtime.manager.has_context
         assert runtime.manager._generation == 2
         assert runtime.manager._session_count == 1
@@ -214,13 +217,13 @@ class TestHeaderCapture:
     def test_ignores_header_outside_runtime(self, runtime, monkeypatch):
         monkeypatch.delenv("AWS_EXECUTION_ENV")
         with patch.object(runtime.endpoint, "start") as start:
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
         assert not runtime.manager.has_context
         start.assert_not_called()
 
     def test_capture_errors_are_swallowed(self, runtime):
         with patch.object(runtime.manager, "observe", side_effect=RuntimeError("boom")):
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
 
     def test_http_invocation_captures_header(self):
         app = BedrockAgentCoreApp()
@@ -236,9 +239,7 @@ class TestHeaderCapture:
                 headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"},
             )
         assert response.status_code == 200
-        headers, session_id = capture.call_args[0]
-        assert headers.get(WORKLOAD_IDENTITY_CONTEXT_HEADER) == "ctx-1"
-        assert session_id == "s1"
+        assert capture.call_args[0] == ("ctx-1", "s1")
 
     def test_websocket_captures_header(self):
         app = BedrockAgentCoreApp()
@@ -254,9 +255,7 @@ class TestHeaderCapture:
                 "/ws", headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
             ) as ws:
                 assert ws.receive_text() == "hi"
-        headers, session_id = capture.call_args[0]
-        assert headers.get(WORKLOAD_IDENTITY_CONTEXT_HEADER) == "ctx-1"
-        assert session_id == "s1"
+        assert capture.call_args[0] == ("ctx-1", "s1")
 
     def test_a2a_captures_header(self):
         from bedrock_agentcore.runtime.a2a import BedrockCallContextBuilder
@@ -273,9 +272,7 @@ class TestHeaderCapture:
         }
         with patch("bedrock_agentcore.runtime.a2a._capture_workload_identity_context") as capture:
             BedrockCallContextBuilder().build(Request(scope))
-        headers, session_id = capture.call_args[0]
-        assert headers.get(WORKLOAD_IDENTITY_CONTEXT_HEADER) == "ctx-1"
-        assert session_id == "s1"
+        assert capture.call_args[0] == ("ctx-1", "s1")
 
     def test_ag_ui_captures_header(self):
         from bedrock_agentcore.runtime.ag_ui import AGUIApp
@@ -292,9 +289,7 @@ class TestHeaderCapture:
         }
         with patch("bedrock_agentcore.runtime.ag_ui._capture_workload_identity_context") as capture:
             AGUIApp()._build_request_context(Request(scope))
-        headers, session_id = capture.call_args[0]
-        assert headers.get(WORKLOAD_IDENTITY_CONTEXT_HEADER) == "ctx-1"
-        assert session_id == "s1"
+        assert capture.call_args[0] == ("ctx-1", "s1")
 
 
 # ---------------------------------------------------------------------------
@@ -605,13 +600,13 @@ class TestNewSessionSwitching:
         assert default_session_credentials.get_frozen_credentials().access_key == "AKIABASE"
 
         with patch.object(runtime.endpoint, "start", return_value=True):
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}, "s1")
+            wic._capture_workload_identity_context("ctx-1", "s1")
         assert startup_credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
         assert default_session_credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
         assert boto3.Session().get_credentials().get_frozen_credentials().access_key == "ASIADECORATED1"
 
         with patch.object(runtime.endpoint, "start", return_value=True):
-            wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-2"}, "s2")
+            wic._capture_workload_identity_context("ctx-2", "s2")
         assert startup_credentials.get_frozen_credentials().access_key == "ASIADECORATED2"
         assert default_session_credentials.get_frozen_credentials().access_key == "ASIADECORATED2"
         assert boto3.Session().get_credentials().get_frozen_credentials().access_key == "ASIADECORATED2"
@@ -646,12 +641,12 @@ class TestSessionScopedBaseCredentials:
         startup_credentials = startup_client._request_signer._credentials
         assert startup_credentials.get_frozen_credentials().access_key == "AKIABASE1"
 
-        wic._capture_workload_identity_context({SESSION_HEADER: "a"}, "a")
+        wic._capture_workload_identity_context(None, "a")
         assert startup_credentials.get_frozen_credentials().access_key == "AKIABASE2"
         assert boto3.client("sts", region_name="us-west-2")._request_signer._credentials.access_key == "AKIABASE2"
         assert boto3.Session().get_credentials().get_frozen_credentials().access_key == "AKIABASE2"
 
-        wic._capture_workload_identity_context({SESSION_HEADER: "b"}, "b")
+        wic._capture_workload_identity_context(None, "b")
         assert startup_credentials.get_frozen_credentials().access_key == "AKIABASE3"
         assert boto3.Session().get_credentials().get_frozen_credentials().access_key == "AKIABASE3"
         assert base_provider.loads == 3
@@ -1044,3 +1039,341 @@ class TestDataPlaneClient:
     def test_parse_version(self):
         assert wic._parse_version("1.43.127") == (1, 43, 127)
         assert wic._parse_version("x.y") is None
+
+
+# ---------------------------------------------------------------------------
+# Request context and exchange before the handler
+# ---------------------------------------------------------------------------
+
+
+class TestRequestContextStorage:
+    def test_getter_defaults_to_none(self):
+        assert contextvars.Context().run(BedrockAgentCoreContext.get_workload_identity_context) is None
+
+    def test_setter_and_getter_are_scoped_to_the_context(self):
+        def _set_and_get(value):
+            BedrockAgentCoreContext.set_workload_identity_context(value)
+            return BedrockAgentCoreContext.get_workload_identity_context()
+
+        assert contextvars.Context().run(_set_and_get, "ctx-1") == "ctx-1"
+        assert contextvars.Context().run(_set_and_get, None) is None
+        assert contextvars.Context().run(BedrockAgentCoreContext.get_workload_identity_context) is None
+
+    @pytest.mark.parametrize(
+        "header_name", [WORKLOAD_IDENTITY_CONTEXT_HEADER, WORKLOAD_IDENTITY_CONTEXT_HEADER.lower()]
+    )
+    def test_read_header_is_case_insensitive(self, header_name):
+        assert wic._read_workload_identity_context({header_name: "ctx-1"}) == "ctx-1"
+
+    def test_read_missing_or_empty_header(self):
+        assert wic._read_workload_identity_context({}) is None
+        assert wic._read_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: ""}) is None
+
+    def test_build_request_context_stores_header(self):
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/invocations",
+            "headers": [(WORKLOAD_IDENTITY_CONTEXT_HEADER.lower().encode(), b"ctx-1")],
+            "query_string": b"",
+        }
+
+        def _build():
+            BedrockAgentCoreApp()._build_request_context(Request(scope))
+            return BedrockAgentCoreContext.get_workload_identity_context()
+
+        assert contextvars.Context().run(_build) == "ctx-1"
+
+    def test_build_request_context_without_header_clears_value(self):
+        scope = {"type": "http", "method": "POST", "path": "/invocations", "headers": [], "query_string": b""}
+
+        def _build():
+            BedrockAgentCoreContext.set_workload_identity_context("stale")
+            BedrockAgentCoreApp()._build_request_context(Request(scope))
+            return BedrockAgentCoreContext.get_workload_identity_context()
+
+        assert contextvars.Context().run(_build) is None
+
+
+class TestExchangeBeforeHandler:
+    @pytest.fixture
+    def app_client(self, runtime, client):
+        """App whose handlers record the data plane calls made before they run."""
+        app = BedrockAgentCoreApp()
+        seen = []
+
+        @app.entrypoint
+        def handler(payload):
+            seen.append(list(client.calls))
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            yield SimpleNamespace(app=app, http=TestClient(app), seen=seen)
+
+    @staticmethod
+    def _invoke(app_client, session_id="s1", encrypted_context="ctx-1"):
+        headers = {SESSION_HEADER: session_id}
+        if encrypted_context:
+            headers[WORKLOAD_IDENTITY_CONTEXT_HEADER] = encrypted_context
+        response = app_client.http.post("/invocations", json={}, headers=headers)
+        assert response.status_code == 200
+
+    def test_sync_handler_runs_after_issue(self, app_client):
+        self._invoke(app_client)
+        assert app_client.seen == [[("issue", "ctx-1")]]
+
+    def test_async_handler_runs_after_issue(self, runtime, client):
+        app = BedrockAgentCoreApp()
+        seen = []
+
+        @app.entrypoint
+        async def handler(payload):
+            seen.append(list(client.calls))
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            response = TestClient(app).post(
+                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert response.status_code == 200
+        assert seen == [[("issue", "ctx-1")]]
+
+    def test_websocket_handler_runs_after_issue(self, runtime, client):
+        app = BedrockAgentCoreApp()
+        seen = []
+
+        @app.websocket
+        async def handler(websocket, context):
+            seen.append(list(client.calls))
+            await websocket.accept()
+            await websocket.close()
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            with TestClient(app).websocket_connect(
+                "/ws", headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            ):
+                pass
+        assert seen == [[("issue", "ctx-1")]]
+
+    def test_handler_aws_calls_use_decorated_credentials(self, runtime, client):
+        app = BedrockAgentCoreApp()
+        keys = []
+
+        @app.entrypoint
+        def handler(payload):
+            keys.append(boto3.Session().get_credentials().get_frozen_credentials().access_key)
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            TestClient(app).post(
+                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert keys == ["ASIADECORATED1"]
+        assert client.calls == [("issue", "ctx-1")]
+
+    def test_cached_envelope_is_not_reissued(self, app_client, client):
+        self._invoke(app_client)
+        with patch.object(wic, "_prepare_workload_identity_credentials") as prepare:
+            self._invoke(app_client)
+            self._invoke(app_client)
+        prepare.assert_not_called()
+        assert client.calls == [("issue", "ctx-1")]
+
+    def test_new_session_issues_before_handler(self, app_client):
+        self._invoke(app_client, "s1", "ctx-1")
+        self._invoke(app_client, "s2", "ctx-2")
+        assert app_client.seen[-1] == [("issue", "ctx-1"), ("issue", "ctx-2")]
+
+    def test_refresh_before_handler_when_due(self, app_client, client, clock):
+        self._invoke(app_client)
+        clock.advance(3600 - wic.ADVISORY_REFRESH_SECONDS + 1)
+        self._invoke(app_client)
+        assert app_client.seen[-1] == [("issue", "ctx-1"), ("refresh", "refresh1")]
+
+    def test_without_header_no_exchange(self, app_client, client):
+        self._invoke(app_client, encrypted_context=None)
+        assert app_client.seen == [[]]
+        assert client.calls == []
+
+    def test_outside_runtime_no_exchange(self, app_client, client, monkeypatch):
+        monkeypatch.delenv("AWS_EXECUTION_ENV")
+        self._invoke(app_client)
+        assert client.calls == []
+
+    def test_failure_is_logged_and_handler_still_runs_fail_closed(self, runtime, client, caplog):
+        client.errors = [wic._AccessDeniedError("HTTP 403", 403)] * 2
+        app = BedrockAgentCoreApp()
+        outcome = []
+
+        @app.entrypoint
+        def handler(payload):
+            try:
+                boto3.Session().get_credentials().get_frozen_credentials()
+                outcome.append("credentials")
+            except CredentialRetrievalError:
+                outcome.append("raised")
+            return {"ok": True}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                response = TestClient(app).post(
+                    "/invocations",
+                    json={},
+                    headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"},
+                )
+        assert response.status_code == 200
+        assert outcome == ["raised"]
+        assert any("before the handler" in r.getMessage() for r in caplog.records)
+        assert "ctx-secret" not in caplog.text
+
+    def test_exchange_runs_off_the_event_loop_thread(self, runtime, client):
+        threads = []
+        original_issue = client.issue
+
+        def issue(value):
+            threads.append(threading.get_ident())
+            return original_issue(value)
+
+        client.issue = issue
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+
+        async def _run():
+            await wic._aprepare_workload_identity_credentials()
+            return threading.get_ident()
+
+        loop_thread = asyncio.run(_run())
+        assert len(threads) == 1
+        assert threads[0] != loop_thread
+
+    def test_aprepare_skips_thread_when_cached(self, runtime):
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        wic._prepare_workload_identity_credentials()
+        with patch.object(wic.asyncio, "to_thread") as to_thread:
+            asyncio.run(wic._aprepare_workload_identity_credentials())
+        to_thread.assert_not_called()
+
+    def test_needs_exchange(self, manager, clock):
+        assert not manager.needs_exchange()
+        manager.observe("s1", "ctx-1")
+        assert manager.needs_exchange()
+        manager.prepare()
+        assert not manager.needs_exchange()
+        manager.observe("s2", "ctx-2")
+        assert manager.needs_exchange()
+
+    def test_prepare_is_a_no_op_when_disabled(self, manager, client):
+        manager.observe("s1", "ctx-1")
+        client.errors = [wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)]
+        manager.prepare()
+        assert manager.disabled
+        manager.observe("s2", "ctx-2")
+        manager.prepare()
+        assert len(client.calls) == 1
+
+    def test_a2a_executor_prepares_before_running(self, runtime, client):
+        from bedrock_agentcore.runtime.a2a import _WorkloadIdentityReadyExecutor
+
+        seen = []
+
+        class Inner:
+            async def execute(self, context, event_queue):
+                seen.append(list(client.calls))
+
+            async def cancel(self, context, event_queue):
+                seen.append("cancel")
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        executor = _WorkloadIdentityReadyExecutor(Inner())
+        asyncio.run(executor.execute(None, None))
+        asyncio.run(executor.cancel(None, None))
+        assert seen == [[("issue", "ctx-1")], "cancel"]
+
+    def test_ag_ui_prepares_before_handler(self, runtime, client):
+        from bedrock_agentcore.runtime.ag_ui import AGUIApp
+
+        app = AGUIApp()
+        seen = []
+
+        @app.entrypoint
+        async def handler(run_input):
+            seen.append(list(client.calls))
+            if False:
+                yield
+
+        body = {
+            "threadId": "t",
+            "runId": "r",
+            "state": {},
+            "messages": [],
+            "tools": [],
+            "context": [],
+            "forwardedProps": {},
+        }
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            response = TestClient(app).post(
+                "/invocations", json=body, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert response.status_code == 200
+        assert seen == [[("issue", "ctx-1")]]
+
+
+# ---------------------------------------------------------------------------
+# Import order
+# ---------------------------------------------------------------------------
+
+
+class TestImportOrderWarning:
+    @staticmethod
+    def _warnings(caplog):
+        return [
+            r for r in caplog.records if r.levelno == logging.WARNING and "Import bedrock_agentcore" in r.getMessage()
+        ]
+
+    def test_warns_when_default_session_resolved_credentials(self, runtime, monkeypatch, caplog):
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
+        boto3.client("sts", region_name="us-west-2")
+        assert boto3.DEFAULT_SESSION is not None
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._install_workload_identity_credentials()
+            wic._install_workload_identity_credentials()
+        assert wic._hook_installed.is_set()
+        assert len(self._warnings(caplog)) == 1
+        assert "AKIAEXAMPLE" not in caplog.text
+
+    def test_no_warning_without_default_session(self, runtime, caplog):
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._install_workload_identity_credentials()
+        assert wic._hook_installed.is_set()
+        assert self._warnings(caplog) == []
+
+    def test_no_warning_when_default_session_has_not_resolved_credentials(self, runtime, caplog):
+        boto3.setup_default_session(region_name="us-west-2")
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._install_workload_identity_credentials()
+        assert self._warnings(caplog) == []
+        # Credentials resolved after the install go through the provider.
+        methods = _methods(boto3.DEFAULT_SESSION._session.get_component("credential_provider"))
+        assert wic.PROVIDER_METHOD in methods
+
+    def test_warns_when_session_internals_are_unknown(self, runtime, monkeypatch, caplog):
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", object())
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._install_workload_identity_credentials()
+        assert len(self._warnings(caplog)) == 1
+
+    def test_no_warning_when_boto3_not_imported(self, monkeypatch, caplog):
+        monkeypatch.delitem(sys.modules, "boto3")
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._warn_if_default_session_resolved()
+        assert self._warnings(caplog) == []
+
+    def test_no_warning_outside_runtime(self, runtime, monkeypatch, caplog):
+        monkeypatch.delenv("AWS_EXECUTION_ENV")
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", object())
+        with caplog.at_level(logging.WARNING, logger=wic.__name__):
+            wic._install_workload_identity_credentials()
+        assert self._warnings(caplog) == []

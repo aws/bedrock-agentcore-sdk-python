@@ -36,8 +36,10 @@ from .models import (
 )
 from .tracing import _ensure_baggage_processor_registered
 from .workload_identity_credentials import (
+    _aprepare_workload_identity_credentials,
     _capture_workload_identity_context,
     _install_workload_identity_credentials,
+    _read_workload_identity_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -168,7 +170,9 @@ class AGUIApp(Starlette):
         request_id = headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         session_id = headers.get(SESSION_HEADER)
         BedrockAgentCoreContext.set_request_context(request_id, session_id)
-        _capture_workload_identity_context(headers, session_id)
+        encrypted_context = _read_workload_identity_context(headers)
+        BedrockAgentCoreContext.set_workload_identity_context(encrypted_context)
+        _capture_workload_identity_context(encrypted_context, session_id)
 
         workload_access_token = headers.get(ACCESS_TOKEN_HEADER)
         if workload_access_token:
@@ -235,6 +239,8 @@ class AGUIApp(Starlette):
         from ag_ui.encoder import EventEncoder
 
         request_context = self._build_request_context(request)
+        # Exchange the workload identity context, when needed, before the handler's first AWS call.
+        await _aprepare_workload_identity_credentials()
 
         if self._handler is None:
             return JSONResponse({"error": "No entrypoint defined"}, status_code=500)
@@ -278,6 +284,7 @@ class AGUIApp(Starlette):
 
         await websocket.accept()
         request_context = self._build_request_context(websocket)
+        await _aprepare_workload_identity_credentials()
 
         if self._handler is None:
             logger.error("No entrypoint defined")

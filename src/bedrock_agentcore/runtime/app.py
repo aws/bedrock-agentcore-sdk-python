@@ -58,8 +58,10 @@ from .models import (
 from .tracing import _ensure_baggage_processor_registered
 from .utils import convert_complex_objects
 from .workload_identity_credentials import (
+    _aprepare_workload_identity_credentials,
     _capture_workload_identity_context,
     _install_workload_identity_credentials,
+    _read_workload_identity_context,
 )
 
 # Sentinel so we only parse OTEL_RESOURCE_ATTRIBUTES once per process.
@@ -244,7 +246,13 @@ class _Hook:
 
 
 class BedrockAgentCoreApp(Starlette):
-    """Bedrock AgentCore application class that extends Starlette for AI agent deployment."""
+    """Bedrock AgentCore application class that extends Starlette for AI agent deployment.
+
+    On AgentCore Runtime, import ``bedrock_agentcore`` before creating boto3 clients, so
+    their AWS calls use the execution role credentials decorated with the agent's
+    workload identity. Clients created from a boto3 session whose credentials were
+    already resolved keep the execution role credentials.
+    """
 
     def __init__(
         self,
@@ -685,7 +693,9 @@ class BedrockAgentCoreApp(Starlette):
 
             session_id = headers.get(SESSION_HEADER)
             BedrockAgentCoreContext.set_request_context(request_id, session_id)
-            _capture_workload_identity_context(headers, session_id)
+            encrypted_context = _read_workload_identity_context(headers)
+            BedrockAgentCoreContext.set_workload_identity_context(encrypted_context)
+            _capture_workload_identity_context(encrypted_context, session_id)
 
             agent_identity_token = headers.get(IDENTITY_WAT_HEADER) or headers.get(ACCESS_TOKEN_HEADER)
             if agent_identity_token:
@@ -814,6 +824,8 @@ class BedrockAgentCoreApp(Starlette):
 
     async def _handle_invocation(self, request):
         request_context = self._build_request_context(request)
+        # Exchange the workload identity context, when needed, before the handler's first AWS call.
+        await _aprepare_workload_identity_credentials()
 
         start_time = time.time()
 
@@ -940,6 +952,7 @@ class BedrockAgentCoreApp(Starlette):
     async def _handle_websocket(self, websocket: WebSocket):
         """Handle WebSocket connections."""
         request_context = self._build_request_context(websocket)
+        await _aprepare_workload_identity_credentials()
 
         try:
             handler = self._websocket_handler

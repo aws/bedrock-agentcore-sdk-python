@@ -256,7 +256,7 @@ class TestWorkloadIdentityCredentialsIntegration:
             wic._install_workload_identity_credentials()
         assert not wic._hook_installed.is_set()
 
-        wic._capture_workload_identity_context({WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctxc"}, "s1")
+        wic._capture_workload_identity_context("ctxc", "s1")
         assert agentcore_runtime.running
         credentials = boto3.Session().get_credentials()
         assert credentials.method == "container-role"
