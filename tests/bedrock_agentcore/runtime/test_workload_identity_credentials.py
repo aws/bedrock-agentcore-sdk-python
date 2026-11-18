@@ -1,6 +1,7 @@
 """Tests for workload identity credentials on AgentCore Runtime."""
 
 import asyncio
+import concurrent.futures
 import contextvars
 import datetime
 import json
@@ -155,6 +156,7 @@ def runtime(monkeypatch, manager, tmp_path):
     monkeypatch.setattr(wic, "_hook_installed", threading.Event())
     monkeypatch.setattr(wic, "_endpoint_ready", threading.Event())
     monkeypatch.setattr(wic, "_client_check_done", threading.Event())
+    monkeypatch.setattr(wic, "_exchange_future", None)
     monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
     original = botocore.credentials.create_credential_resolver
     yield SimpleNamespace(manager=manager, endpoint=endpoint)
@@ -584,6 +586,7 @@ class TestIssueAndRefresh:
         assert frozen.access_key == "ASIADECORATED1"
         assert client.calls == [("issue", "ctx-1")]
 
+    @pytest.mark.skipif(not wic._SUPPORTS_ACCOUNT_ID, reason="botocore without account ID support")
     def test_account_id_comes_from_assumed_role_arn(self, manager):
         manager.observe("s1", "ctx-1")
         assert manager.credentials().get_frozen_credentials().account_id == "111122223333"
@@ -1349,31 +1352,96 @@ class TestExchangeBeforeHandler:
         self._invoke(app_client)
         assert client.calls == []
 
-    def test_failure_is_logged_and_handler_still_runs_fail_closed(self, runtime, client, caplog):
-        client.errors = [wic._AccessDeniedError("HTTP 403", 403)] * 2
+    def test_failure_fails_request_without_running_handler(self, runtime, client, caplog):
+        client.errors = [wic._AccessDeniedError("HTTP 403", 403)]
         app = BedrockAgentCoreApp()
-        outcome = []
+        calls = []
 
         @app.entrypoint
         def handler(payload):
-            try:
-                boto3.Session().get_credentials().get_frozen_credentials()
-                outcome.append("credentials")
-            except CredentialRetrievalError:
-                outcome.append("raised")
-            return {"ok": True}
+            calls.append(payload)
+            return {"key": boto3.Session().get_credentials().get_frozen_credentials().access_key}
 
+        http = TestClient(app)
+        headers = {SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"}
         with patch.object(runtime.endpoint, "start", return_value=True):
             with caplog.at_level(logging.WARNING, logger=wic.__name__):
-                response = TestClient(app).post(
-                    "/invocations",
-                    json={},
-                    headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"},
-                )
+                response = http.post("/invocations", json={}, headers=headers)
+            assert response.status_code == 500
+            assert calls == []
+            assert any("Could not obtain" in r.getMessage() for r in caplog.records)
+            assert "ctx-secret" not in caplog.text
+            assert "ctx-secret" not in response.text
+            # The next request tries again.
+            response = http.post("/invocations", json={}, headers=headers)
         assert response.status_code == 200
-        assert outcome == ["raised"]
-        assert any("before the handler" in r.getMessage() for r in caplog.records)
-        assert "ctx-secret" not in caplog.text
+        assert response.json() == {"key": "ASIADECORATED1"}
+
+    def test_websocket_failure_closes_without_running_handler(self, runtime, client):
+        from starlette.websockets import WebSocketDisconnect
+
+        client.errors = [wic._AccessDeniedError("HTTP 403", 403)]
+        app = BedrockAgentCoreApp()
+        calls = []
+
+        @app.websocket
+        async def handler(websocket, context):
+            calls.append(context)
+            await websocket.accept()
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            with pytest.raises(WebSocketDisconnect):
+                with TestClient(app).websocket_connect(
+                    "/ws", headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+                ) as ws:
+                    ws.receive_text()
+        assert calls == []
+
+    def test_ag_ui_failure_fails_request(self, runtime, client):
+        from bedrock_agentcore.runtime.ag_ui import AGUIApp
+
+        client.errors = [wic._AccessDeniedError("HTTP 403", 403)]
+        app = AGUIApp()
+        calls = []
+
+        @app.entrypoint
+        async def handler(run_input):
+            calls.append(run_input)
+            if False:
+                yield
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            response = TestClient(app).post(
+                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert response.status_code == 500
+        assert calls == []
+
+    def test_a2a_executor_does_not_run_on_failure(self, runtime, client):
+        from bedrock_agentcore.runtime.a2a import _WorkloadIdentityReadyExecutor
+
+        client.errors = [wic._AccessDeniedError("HTTP 403", 403)]
+        inner = MagicMock()
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        with pytest.raises(wic.WorkloadIdentityContextError):
+            asyncio.run(_WorkloadIdentityReadyExecutor(inner).execute(None, None))
+        inner.execute.assert_not_called()
+
+    def test_unavailable_operation_does_not_fail_request(self, runtime, client):
+        client.errors = [wic._UnknownOperationError("HTTP 400 (UnknownOperationException)", 400)]
+        app = BedrockAgentCoreApp()
+
+        @app.entrypoint
+        def handler(payload):
+            return {"key": boto3.Session().get_credentials().get_frozen_credentials().access_key}
+
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            response = TestClient(app).post(
+                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
+            )
+        assert response.status_code == 200
+        assert response.json() == {"key": "AKIABASE"}
 
     def test_exchange_runs_off_the_event_loop_thread(self, runtime, client):
         threads = []
@@ -1399,9 +1467,9 @@ class TestExchangeBeforeHandler:
         with patch.object(runtime.endpoint, "start", return_value=True):
             wic._capture_workload_identity_context("ctx-1", "s1")
         wic._prepare_workload_identity_credentials()
-        with patch.object(wic.asyncio, "to_thread") as to_thread:
+        with patch.object(wic, "_submit_exchange") as submit:
             asyncio.run(wic._aprepare_workload_identity_credentials())
-        to_thread.assert_not_called()
+        submit.assert_not_called()
 
     def test_needs_exchange(self, manager, clock):
         assert not manager.needs_exchange()
@@ -1474,58 +1542,130 @@ class TestExchangeBeforeHandler:
 # ---------------------------------------------------------------------------
 
 
-class TestImportOrderWarning:
+def _default_session_with(method):
+    session = _session_with_resolved_credentials(method)
+    boto3.DEFAULT_SESSION = session
+    return session
+
+
+class TestDefaultSessionAdoption:
     @staticmethod
     def _warnings(caplog):
-        return [
-            r for r in caplog.records if r.levelno == logging.WARNING and "Import bedrock_agentcore" in r.getMessage()
-        ]
+        return [r for r in caplog.records if r.levelno == logging.WARNING]
 
-    def test_warns_when_default_session_resolved_credentials(self, runtime, monkeypatch, caplog):
-        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
-        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
-        boto3.client("sts", region_name="us-west-2")
-        assert boto3.DEFAULT_SESSION is not None
+    def test_resolved_execution_role_credentials_are_replaced(self, runtime, client, base_provider, caplog):
+        session = _default_session_with("iam-role")
+        early_client = boto3.client("sts")
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             wic._install_workload_identity_credentials()
-            wic._install_workload_identity_credentials()
-        assert wic._hook_installed.is_set()
-        assert len(self._warnings(caplog)) == 1
-        assert "AKIAEXAMPLE" not in caplog.text
+        assert self._warnings(caplog) == []
+        assert boto3.DEFAULT_SESSION is session
+        assert session.region_name == "eu-west-1"
+        shared = session._session.get_credentials()
+        assert shared is runtime.manager.credentials()
+        # Seeded from the credentials already resolved: nothing is read again, no call is made.
+        assert shared.get_frozen_credentials().access_key == "AKIAEARLY"
+        assert base_provider.loads == 0
+        assert client.calls == []
 
-    def test_no_warning_without_default_session(self, runtime, caplog):
+        later_client = boto3.client("sts")
+        with patch.object(runtime.endpoint, "start", return_value=True):
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        assert later_client._request_signer._credentials.get_frozen_credentials().access_key == "ASIADECORATED1"
+        # Created before the install: keeps the credentials it resolved.
+        assert early_client._request_signer._credentials.get_frozen_credentials().access_key == "AKIAEARLY"
+
+    def test_profile_of_the_session_is_kept(self, runtime, tmp_path, monkeypatch):
+        (tmp_path / "config").write_text("[profile agent]\nregion = ap-south-1\n")
+        session = boto3.Session(profile_name="agent")
+        session._session._credentials = Credentials("AKIAEARLY", "s", "t", method="iam-role")
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", session)
+        wic._install_workload_identity_credentials()
+        assert session.profile_name == "agent"
+        assert session.region_name == "ap-south-1"
+        assert session._session.get_credentials().method == wic.PROVIDER_METHOD
+
+    @pytest.mark.parametrize(
+        "method", ["env", "shared-credentials-file", "assume-role", "sso", "explicit", "container-role", None]
+    )
+    def test_application_configured_credentials_are_kept(self, runtime, method, caplog):
+        session = _default_session_with(method)
+        original = session._session._credentials
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             wic._install_workload_identity_credentials()
-        assert wic._hook_installed.is_set()
+        assert session._session._credentials is original
         assert self._warnings(caplog) == []
 
-    def test_no_warning_when_default_session_has_not_resolved_credentials(self, runtime, caplog):
+    def test_explicit_keys_are_kept(self, runtime):
+        boto3.setup_default_session(
+            aws_access_key_id="AKIAEXPLICIT", aws_secret_access_key="s", region_name="us-west-2"
+        )
+        boto3.client("sts")
+        wic._install_workload_identity_credentials()
+        assert boto3.DEFAULT_SESSION._session.get_credentials().access_key == "AKIAEXPLICIT"
+
+    def test_unresolved_default_session_is_left_alone(self, runtime, caplog):
         boto3.setup_default_session(region_name="us-west-2")
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             wic._install_workload_identity_credentials()
+        assert boto3.DEFAULT_SESSION._session._credentials is None
         assert self._warnings(caplog) == []
-        # Credentials resolved after the install go through the provider.
         methods = _methods(boto3.DEFAULT_SESSION._session.get_component("credential_provider"))
         assert wic.PROVIDER_METHOD in methods
 
-    def test_warns_when_session_internals_are_unknown(self, runtime, monkeypatch, caplog):
-        monkeypatch.setattr(boto3, "DEFAULT_SESSION", object())
+    @pytest.mark.parametrize(
+        "session",
+        [
+            object(),  # no _session
+            SimpleNamespace(_session=object()),  # no _credentials
+            SimpleNamespace(_session=SimpleNamespace(_credentials=SimpleNamespace(method="iam-role"))),  # wrong type
+        ],
+        ids=["no-botocore-session", "no-credentials-attribute", "unexpected-credentials-type"],
+    )
+    def test_unexpected_internals_warn_and_leave_session(self, runtime, monkeypatch, caplog, session):
+        monkeypatch.setattr(boto3, "DEFAULT_SESSION", session)
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
             wic._install_workload_identity_credentials()
+        warnings = self._warnings(caplog)
+        assert len(warnings) == 1
+        assert "Import bedrock_agentcore" in warnings[0].getMessage()
+        assert wic._hook_installed.is_set()
+
+    def test_adoption_failure_warns_once_without_secrets(self, runtime, caplog):
+        session = _default_session_with("iam-role")
+        original = session._session._credentials
+        with patch.object(runtime.manager, "adopt_base_credentials", side_effect=RuntimeError("boom")):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                wic._install_workload_identity_credentials()
+                wic._install_workload_identity_credentials()
+        assert len(self._warnings(caplog)) == 1
+        assert "earlysecret" not in caplog.text
+        assert session._session._credentials is original
+
+    def test_no_shared_credentials_warns(self, runtime, caplog):
+        _default_session_with("iam-role")
+        with patch.object(runtime.manager, "adopt_base_credentials", return_value=None):
+            with caplog.at_level(logging.WARNING, logger=wic.__name__):
+                wic._install_workload_identity_credentials()
         assert len(self._warnings(caplog)) == 1
 
-    def test_no_warning_when_boto3_not_imported(self, monkeypatch, caplog):
-        monkeypatch.delitem(sys.modules, "boto3")
+    def test_no_default_session_or_boto3(self, runtime, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger=wic.__name__):
-            wic._warn_if_default_session_resolved()
+            wic._adopt_default_session_credentials()
+            monkeypatch.delitem(sys.modules, "boto3")
+            wic._adopt_default_session_credentials()
         assert self._warnings(caplog) == []
 
-    def test_no_warning_outside_runtime(self, runtime, monkeypatch, caplog):
+    def test_not_adopted_outside_runtime(self, runtime, monkeypatch):
         monkeypatch.delenv("AWS_EXECUTION_ENV")
-        monkeypatch.setattr(boto3, "DEFAULT_SESSION", object())
-        with caplog.at_level(logging.WARNING, logger=wic.__name__):
-            wic._install_workload_identity_credentials()
-        assert self._warnings(caplog) == []
+        session = _default_session_with("iam-role")
+        wic._install_workload_identity_credentials()
+        assert session._session._credentials.method == "iam-role"
+
+    def test_adopt_after_a_request_keeps_current_base(self, manager, base_provider):
+        manager.observe("s1")
+        shared = manager.adopt_base_credentials(Credentials("AKIAEARLY", "s", "t", method="iam-role"))
+        assert shared.get_frozen_credentials().access_key == "AKIABASE"
 
 
 # ---------------------------------------------------------------------------
@@ -1822,7 +1962,7 @@ class TestPrepareBudget:
         assert wic._READ_TIMEOUT_SECONDS == 5.0
         assert wic._PREPARE_BUDGET_SECONDS == 5.0
 
-    def test_slow_exchange_lets_handler_run_and_first_aws_call_waits(self, runtime, client, monkeypatch, caplog):
+    def test_slow_exchange_fails_request_and_later_request_waits_for_it(self, runtime, client, monkeypatch, caplog):
         monkeypatch.setattr(wic, "_PREPARE_BUDGET_SECONDS", 0.05)
         release = threading.Event()
         original_issue = client.issue
@@ -1833,56 +1973,52 @@ class TestPrepareBudget:
 
         client.issue = slow_issue
         app = BedrockAgentCoreApp()
-        seen = []
+        calls = []
 
         @app.entrypoint
         def handler(payload):
-            seen.append(len(client.calls))  # exchange still in flight
-            release.set()
-            seen.append(boto3.Session().get_credentials().get_frozen_credentials().access_key)
+            calls.append(boto3.Session().get_credentials().get_frozen_credentials().access_key)
             return {"ok": True}
 
+        http = TestClient(app)
+        headers = {SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"}
         with patch.object(runtime.endpoint, "start", return_value=True):
             with caplog.at_level(logging.WARNING, logger=wic.__name__):
-                response = TestClient(app).post(
-                    "/invocations",
-                    json={},
-                    headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-secret"},
-                )
-        assert response.status_code == 200
-        assert seen == [0, "ASIADECORATED1"]
+                first = http.post("/invocations", json={}, headers=headers)
+                second = http.post("/invocations", json={}, headers=headers)
+            assert first.status_code == second.status_code == 500
+            assert calls == []
+            # Both requests share the one exchange still in flight.
+            assert wic._exchange_future is not None and not wic._exchange_future.done()
+            release.set()
+            wic._exchange_future.result(timeout=10)
+            assert http.post("/invocations", json={}, headers=headers).status_code == 200
+        assert calls == ["ASIADECORATED1"]
         assert client.calls == [("issue", "ctx-secret")]
         assert any("not obtained within" in r.getMessage() for r in caplog.records)
         assert "ctx-secret" not in caplog.text
 
-    def test_slow_exchange_failure_fails_first_aws_call(self, runtime, client, monkeypatch):
+    def test_timed_out_exchange_failure_is_collected(self, runtime, client, monkeypatch):
         monkeypatch.setattr(wic, "_PREPARE_BUDGET_SECONDS", 0.05)
         release = threading.Event()
 
         def slow_denied(value):
-            client.calls.append(("issue", value))
             assert release.wait(10)
             raise wic._AccessDeniedError("HTTP 403", 403)
 
         client.issue = slow_denied
-        app = BedrockAgentCoreApp()
-        outcome = []
-
-        @app.entrypoint
-        def handler(payload):
-            release.set()
-            try:
-                boto3.Session().get_credentials().get_frozen_credentials()
-                outcome.append("credentials")
-            except CredentialRetrievalError:
-                outcome.append("raised")
-            return {"ok": True}
-
         with patch.object(runtime.endpoint, "start", return_value=True):
-            TestClient(app).post(
-                "/invocations", json={}, headers={SESSION_HEADER: "s1", WORKLOAD_IDENTITY_CONTEXT_HEADER: "ctx-1"}
-            )
-        assert outcome == ["raised"]
+            wic._capture_workload_identity_context("ctx-1", "s1")
+        with pytest.raises(wic.WorkloadIdentityContextError):
+            asyncio.run(wic._aprepare_workload_identity_credentials())
+        future = wic._exchange_future
+        release.set()
+        concurrent.futures.wait([future], timeout=10)
+        assert isinstance(future.exception(), CredentialRetrievalError)
+        # A finished exchange is replaced by a new one on the next request.
+        client.issue = FakeClient(client.clock).issue
+        asyncio.run(wic._aprepare_workload_identity_credentials())
+        assert wic._exchange_future is not future
 
     def test_exchange_within_budget_has_no_warning(self, runtime, caplog):
         with patch.object(runtime.endpoint, "start", return_value=True):

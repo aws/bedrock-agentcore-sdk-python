@@ -25,9 +25,9 @@ session, and the first request of each new session switches the shared credentia
 to that session's credentials. The app stores the header in
 ``BedrockAgentCoreContext`` and obtains the credentials before it calls the handler,
 off the event loop and only when no valid credentials are cached, so the handler's
-first AWS call already uses them. A request waits for them for a few seconds at
-most; past that the handler runs and its first AWS call waits instead. Once the
-header has been seen, a failure to obtain decorated credentials is raised rather
+first AWS call already uses them. If they cannot be obtained, or not within a few
+seconds, the request fails and the handler does not run. Once the header has been
+seen, a failure to obtain decorated credentials is raised rather
 than answered with the execution role credentials.
 
 Where the service does not support the operation, the execution role credentials
@@ -35,11 +35,11 @@ are served and the exchange is tried again after a backoff that grows up to a fe
 minutes.
 
 Import ``bedrock_agentcore`` before creating boto3 clients. botocore caches the
-credentials a session resolves, so clients created earlier, and clients created
-later from a boto3 session that had already resolved its credentials, keep the
-execution role credentials. A warning is logged when boto3's default session is in
-that state at install time, and another lists the services of such clients when the
-first context arrives.
+credentials a session resolves, so clients created earlier keep the execution role
+credentials; a warning lists their services when the first context arrives. If
+boto3's default session already resolved the execution role credentials when the
+hook is installed, it is pointed at the shared credentials, so clients created from
+it afterwards use them.
 
 Importing this module has no side effects. ``_install_workload_identity_credentials``
 installs the hook; it does nothing outside AgentCore Runtime and makes no network
@@ -47,6 +47,7 @@ calls.
 """
 
 import asyncio
+import concurrent.futures
 import datetime
 import functools
 import gc
@@ -119,7 +120,7 @@ _MAX_RETRY_DELAY_SECONDS = 2.0
 _CONNECT_TIMEOUT_SECONDS = 2.0
 _READ_TIMEOUT_SECONDS = 5.0
 # How long a request waits for credentials before its handler runs. Past it, the
-# handler runs and its first AWS call waits for the exchange, which fails closed.
+# request fails and the handler does not run.
 _PREPARE_BUDGET_SECONDS = 5.0
 
 
@@ -661,6 +662,19 @@ class _WorkloadIdentityCredentialManager:
                     self._base_session_count = session_count
             return self._base_credentials
 
+    def adopt_base_credentials(self, credentials: Credentials) -> Optional[RefreshableCredentials]:
+        """Use already resolved execution role credentials as the base and return the shared credentials.
+
+        Lets credentials resolved before the hook was installed be replaced by the
+        shared credentials without reading the execution role credentials again.
+        Has no effect on the base once credentials exist or a request was seen.
+        """
+        with self._fetch_lock:
+            if self._credentials is None and self._base_credentials is None and self._session_count == 0:
+                self._base_credentials = credentials
+                self._base_session_count = 0
+        return self.credentials()
+
     def _signing_credentials(self) -> ReadOnlyCredentials:
         credentials = self._load_base_credentials()
         if credentials is None:
@@ -715,6 +729,9 @@ _hook_installed = threading.Event()
 _endpoint_lock = threading.Lock()
 _endpoint_ready = threading.Event()  # started, or not needed because the application set container credentials
 _client_check_done = threading.Event()
+_exchange_lock = threading.Lock()
+_exchange_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_exchange_future: "Optional[concurrent.futures.Future[None]]" = None
 
 
 def _parse_version(version: str) -> Optional[Tuple[int, ...]]:
@@ -833,27 +850,50 @@ def _install_hook() -> None:
         return
     _hook_installed.set()
     logger.debug("Workload identity credential provider installed")
-    _warn_if_default_session_resolved()
+    _adopt_default_session_credentials()
 
 
-def _warn_if_default_session_resolved() -> None:
-    """Warn when boto3's default session already resolved credentials without the provider.
+def _adopt_default_session_credentials() -> None:
+    """Point boto3's default session at the shared credentials if it resolved execution role credentials.
 
-    botocore caches a session's credentials, so clients created from that session
-    before or after this point keep the execution role credentials.
+    botocore caches the credentials a session resolves, so without this, clients
+    created from boto3's default session after this point would keep the execution
+    role credentials. Only credentials from the instance metadata service, where
+    AgentCore Runtime provides the execution role credentials, are replaced:
+    credentials the application configured (environment variables, profiles,
+    explicit keys, container credentials) keep precedence. The session itself, with
+    its Region and profile, is kept. Makes no network call: the credentials already
+    resolved become the execution role credentials of the shared credentials.
+
+    Relies on ``boto3.Session._session`` and ``botocore.session.Session._credentials``
+    (verified with boto3 1.43 and botocore 1.33 to 1.43). Anything unexpected leaves
+    the session as is and logs a warning; never raises.
     """
     boto3 = sys.modules.get("boto3")
     session = getattr(boto3, "DEFAULT_SESSION", None) if boto3 is not None else None
     if session is None:
         return
-    botocore_session = getattr(session, "_session", None)
-    if botocore_session is not None and getattr(botocore_session, "_credentials", True) is None:
-        return  # credentials not resolved yet; they will go through the provider
-    logger.warning(
-        "boto3's default session resolved its credentials before bedrock_agentcore was imported; boto3 "
-        "clients created from it keep using the execution role credentials. Import bedrock_agentcore "
-        "before creating boto3 clients."
-    )
+    try:
+        botocore_session = session._session
+        resolved = botocore_session._credentials
+        if resolved is None:
+            return  # not resolved yet; they will go through the provider
+        if getattr(resolved, "method", None) != _INSTANCE_METADATA_METHOD:
+            return  # configured by the application; keeps precedence over the provider
+        if not isinstance(resolved, Credentials):
+            raise TypeError("unexpected credentials type")
+        shared = _manager.adopt_base_credentials(resolved)
+        if shared is None:
+            raise ValueError("no shared credentials")
+        botocore_session._credentials = shared
+        logger.debug("boto3's default session now uses the workload identity credentials")
+    except Exception as e:
+        logger.warning(
+            "boto3's default session resolved its credentials before bedrock_agentcore was imported and could "
+            "not be updated (%s); boto3 clients created from it keep using the execution role credentials. "
+            "Import bedrock_agentcore before creating boto3 clients.",
+            type(e).__name__,
+        )
 
 
 def _services_of_clients_with_execution_role_credentials() -> List[str]:
@@ -962,39 +1002,63 @@ def _prepare_workload_identity_credentials() -> None:
     """Obtain workload identity credentials now if a request has carried a context and none are cached.
 
     Blocking; see ``_aprepare_workload_identity_credentials`` for the request path.
-    A failure is logged and not raised: the credentials stay unavailable, so AWS
-    calls fail rather than use the execution role credentials.
+
+    Raises:
+        CredentialRetrievalError: If decorated credentials cannot be obtained.
     """
     if not _is_agentcore_runtime():
         return
     try:
         _manager.prepare()
-    except Exception as e:
-        logger.warning("Could not obtain workload identity credentials before the handler: %s", type(e).__name__)
-    if _manager.has_context:
-        _warn_about_clients_with_execution_role_credentials()
+    finally:
+        if _manager.has_context:
+            _warn_about_clients_with_execution_role_credentials()
+
+
+def _submit_exchange() -> "concurrent.futures.Future[None]":
+    """Return the exchange in flight, starting one if none is.
+
+    At most one exchange runs in the background, so requests that arrive while a
+    previous one is still running, for example after it exceeded the budget, wait
+    for it instead of starting more.
+    """
+    global _exchange_executor, _exchange_future
+    with _exchange_lock:
+        if _exchange_future is None or _exchange_future.done():
+            if _exchange_executor is None:
+                _exchange_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="bedrock-agentcore-workload-identity"
+                )
+            future = _exchange_executor.submit(_prepare_workload_identity_credentials)
+            # Consume the outcome, so an exchange that finishes after its request gave up is not reported.
+            future.add_done_callback(lambda f: f.cancelled() or f.exception())
+            _exchange_future = future
+        return _exchange_future
 
 
 async def _aprepare_workload_identity_credentials() -> None:
     """Obtain workload identity credentials before the handler runs, without blocking the event loop.
 
     Returns at once when valid credentials are cached, so most requests make no
-    call and do not leave the event loop. Waits at most ``_PREPARE_BUDGET_SECONDS``:
-    past it the handler runs while the exchange continues, and the handler's first
-    AWS call waits for it.
+    call and do not leave the event loop. Otherwise waits at most
+    ``_PREPARE_BUDGET_SECONDS`` for the exchange, which runs in a worker thread.
+
+    Raises:
+        WorkloadIdentityContextError: If the exchange fails or does not finish in
+            time. The request is failed rather than run without its credentials; an
+            exchange that is still running carries on and later requests wait for it.
     """
     try:
         if not _is_agentcore_runtime() or not _manager.needs_exchange():
             return
     except Exception:
         return
-    exchange = asyncio.ensure_future(asyncio.to_thread(_prepare_workload_identity_credentials))
-    # The exchange may finish after the budget; consume its outcome so it is never reported as unretrieved.
-    exchange.add_done_callback(lambda f: f.cancelled() or f.exception())
+    exchange = _submit_exchange()
     try:
-        await asyncio.wait_for(asyncio.shield(exchange), timeout=_PREPARE_BUDGET_SECONDS)
+        await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(exchange)), timeout=_PREPARE_BUDGET_SECONDS)
     except asyncio.TimeoutError:
-        logger.warning(
-            "Workload identity credentials were not obtained within %d seconds; running the handler",
-            _PREPARE_BUDGET_SECONDS,
-        )
+        logger.warning("Workload identity credentials were not obtained within %d seconds", _PREPARE_BUDGET_SECONDS)
+        raise WorkloadIdentityContextError("Workload identity credentials were not obtained in time") from None
+    except Exception as e:
+        logger.warning("Could not obtain workload identity credentials: %s", type(e).__name__)
+        raise WorkloadIdentityContextError("Could not obtain workload identity credentials") from None

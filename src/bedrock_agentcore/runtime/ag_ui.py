@@ -241,10 +241,10 @@ class AGUIApp(Starlette):
 
         try:
             request_context = self._build_request_context(request)
+            # Exchange the workload identity context, when needed, before the handler's first AWS call.
+            await _aprepare_workload_identity_credentials()
         except WorkloadIdentityContextError as e:
             return JSONResponse({"error": str(e)}, status_code=500)
-        # Exchange the workload identity context, when needed, before the handler's first AWS call.
-        await _aprepare_workload_identity_credentials()
 
         if self._handler is None:
             return JSONResponse({"error": "No entrypoint defined"}, status_code=500)
@@ -289,10 +289,10 @@ class AGUIApp(Starlette):
         await websocket.accept()
         try:
             request_context = self._build_request_context(websocket)
+            await _aprepare_workload_identity_credentials()
         except WorkloadIdentityContextError:
             await websocket.close(code=1011)
             return
-        await _aprepare_workload_identity_credentials()
 
         if self._handler is None:
             logger.error("No entrypoint defined")

@@ -307,7 +307,11 @@ class _PerMessageContextvarsExecutor:
 
 
 class _WorkloadIdentityReadyExecutor:
-    """Obtains workload identity credentials, when needed, before the wrapped executor runs."""
+    """Obtains workload identity credentials, when needed, before the wrapped executor runs.
+
+    If they cannot be obtained in time, the executor does not run and the error is
+    raised to the A2A server.
+    """
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner

@@ -829,10 +829,10 @@ class BedrockAgentCoreApp(Starlette):
     async def _handle_invocation(self, request):
         try:
             request_context = self._build_request_context(request)
+            # Exchange the workload identity context, when needed, before the handler's first AWS call.
+            await _aprepare_workload_identity_credentials()
         except WorkloadIdentityContextError as e:
             return JSONResponse({"error": str(e)}, status_code=500)
-        # Exchange the workload identity context, when needed, before the handler's first AWS call.
-        await _aprepare_workload_identity_credentials()
 
         start_time = time.time()
 
@@ -960,10 +960,10 @@ class BedrockAgentCoreApp(Starlette):
         """Handle WebSocket connections."""
         try:
             request_context = self._build_request_context(websocket)
+            await _aprepare_workload_identity_credentials()
         except WorkloadIdentityContextError:
             await websocket.close(code=1011)
             return
-        await _aprepare_workload_identity_credentials()
 
         try:
             handler = self._websocket_handler
