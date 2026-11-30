@@ -16,10 +16,7 @@ permissions:
 jobs:
   lint:
     name: Lint and Format
-    # Distinct job labels keep each ephemeral runner assigned to its intended job.
-    runs-on:
-      - codebuild-agentcore-sdk-python-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      - ci-lint
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
@@ -48,9 +45,7 @@ jobs:
     name: Test Python ${{ matrix.python-version }}
     env:
       UV_PYTHON: ${{ matrix.python-version }}
-    runs-on:
-      - codebuild-agentcore-sdk-python-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      - ci-test-${{ matrix.python-version }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13']
@@ -90,9 +85,7 @@ jobs:
 
   build:
     name: Build Distribution
-    runs-on:
-      - codebuild-agentcore-sdk-python-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      - ci-build
+    runs-on: ubuntu-latest
     needs: [lint, test]
     steps:
       - uses: actions/checkout@v6
@@ -127,9 +120,7 @@ jobs:
 
   test-install:
     name: Test Package Installation
-    runs-on:
-      - codebuild-agentcore-sdk-python-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      - ci-install-${{ matrix.python-version }}
+    runs-on: ubuntu-latest
     needs: build
     strategy:
       matrix:
