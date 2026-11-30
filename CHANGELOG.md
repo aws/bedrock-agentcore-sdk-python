@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.29.0] - 2026-11-30
+
+### Other Changes
+- ci: run CI/CD Pipeline on ubuntu-latest while CodeBuild PAT is broken (#764) (d129250)
+- feat(payments): add merchant credential providers, payment intent lifecycle and AWS Billing connectors (#763) (1355f59)
+
 ## [1.28.0] - 2026-11-25
 
 ### Other Changes
