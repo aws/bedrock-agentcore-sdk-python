@@ -7,11 +7,11 @@ import logging
 import os
 import sys
 import uuid
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 import boto3
 from botocore.config import Config as BotocoreConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 
 from bedrock_agentcore._utils.endpoints import DP_ENDPOINT_OVERRIDE
 from bedrock_agentcore._utils.user_agent import build_user_agent_suffix
@@ -24,14 +24,27 @@ from .mpp import (
     is_mpp_payment_required,
     select_challenge,
 )
+from .types import (
+    AuthorizePaymentIntentResult,
+    BuyerApprovalUrlResult,
+    CapturePaymentIntentResult,
+    InitiatePaymentIntentResult,
+    PaymentIntent,
+    PaymentIntentAmount,
+    PaymentIntentCheckoutDetails,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class PaymentError(Exception):
-    """Base exception for payment operations."""
+    """Base exception for payment operations, with optional safe service diagnostics."""
 
-    pass
+    def __init__(self, *args: Any, code: Optional[str] = None, request_id: Optional[str] = None):
+        """Retain service identifiers without retaining sensitive response content."""
+        super().__init__(*args)
+        self.code = code
+        self.request_id = request_id
 
 
 class PaymentInstrumentNotFound(PaymentError):
@@ -275,7 +288,7 @@ class PaymentManager:
             try:
                 token = self._token_provider()
             except Exception as e:
-                raise PaymentError(f"Token provider failed: {e}") from e
+                raise PaymentError("Token provider failed.") from e
             if not token or not isinstance(token, str) or not token.strip():
                 raise PaymentError("Token provider returned an empty or invalid token.")
             if any(c in token for c in ("\r", "\n", "\x00")):
@@ -838,6 +851,173 @@ class PaymentManager:
 
             logger.error("Failed to delete payment instrument: %s", str(e))
             raise PaymentError(f"Failed to delete payment instrument: {str(e)}") from e
+
+    def _call_payment_intent(self, operation: str, user_id: Optional[str], **params: Any) -> Dict[str, Any]:
+        """Use the bound client and identity without changing shared client state."""
+        params["paymentManagerArn"] = self._payment_manager_arn
+        if user_id and user_id.strip() and not self._is_bearer_auth:
+            params["userId"] = user_id.strip()
+        try:
+            return getattr(self._payment_client, operation)(**params)
+        except ParamValidationError:
+            raise PaymentError(
+                f"{operation} input does not match the installed generated client model",
+                code="ParamValidationError",
+            ) from None
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code", "Unknown")
+            request_id = error.response.get("ResponseMetadata", {}).get("RequestId")
+            # Service messages may echo callback data, credentials or approval URLs.
+            # Do not classify generic validation/ownership errors as payment declines.
+            raise PaymentError(
+                f"{operation} failed ({code}); request ID: {request_id or 'unavailable'}",
+                code=code,
+                request_id=request_id,
+            ) from None
+
+    def create_payment_intent(
+        self,
+        payment_connector_id: str,
+        capture_strategy: str,
+        checkout_details: Union[PaymentIntentCheckoutDetails, Dict[str, Any]],
+        user_id: Optional[str] = None,
+        client_token: Optional[str] = None,
+    ) -> PaymentIntent:
+        """Create a checkout and return its inner paymentIntent.
+
+        Amounts and unit prices remain decimal strings. Checkout details, including
+        USD/EUR, breakdowns and optional fields, pass unchanged to the installed
+        generated client; the service validates arithmetic and provider constraints.
+        Persist a caller token to replay the same logical create across application
+        retries. Otherwise one token is generated for this invocation.
+        IAM callers supply the buyer user_id; bearer auth derives it from the JWT.
+        """
+        result = self._call_payment_intent(
+            "create_payment_intent",
+            user_id,
+            paymentConnectorId=payment_connector_id,
+            captureStrategy=capture_strategy,
+            checkoutDetails=checkout_details,
+            clientToken=client_token if client_token is not None else str(uuid.uuid4()),
+        )
+        return result["paymentIntent"]
+
+    def get_payment_intent(self, payment_intent_id: str, user_id: Optional[str] = None) -> PaymentIntent:
+        """Return the inner intent, including approval state and individual captures.
+
+        Supply the same buyer identity used at creation. Bearer auth uses the JWT
+        subject. Neither HTTP success nor a pending capture means funds settled.
+        """
+        return self._call_payment_intent(
+            "get_payment_intent",
+            user_id,
+            paymentIntentId=payment_intent_id,
+        )["paymentIntent"]
+
+    def create_buyer_approval_url(
+        self,
+        payment_intent_id: str,
+        parent_origin: str,
+        user_id: Optional[str] = None,
+        client_token: Optional[str] = None,
+    ) -> BuyerApprovalUrlResult:
+        """Return the approval URL, intent ID/version and expiry for delivery to UI.
+
+        Agents may create and pass this sensitive URL but must never open or redeem
+        it. Do not log the response. Reuse a caller token for application retries.
+        IAM callers supply the buyer user_id; bearer auth uses the JWT subject.
+        """
+        return self._call_payment_intent(
+            "create_buyer_approval_url",
+            user_id,
+            paymentIntentId=payment_intent_id,
+            parentOrigin=parent_origin,
+            clientToken=client_token if client_token is not None else str(uuid.uuid4()),
+        )
+
+    def initiate_payment_intent(
+        self,
+        payment_intent_id: str,
+        user_id: Optional[str] = None,
+        client_token: Optional[str] = None,
+    ) -> InitiatePaymentIntentResult:
+        """Start the approved checkout from a deterministic backend.
+
+        Return the partner reference and structured, sensitive partnerIntentData
+        unchanged. Do not log the response. Reuse a caller token for application
+        retries and carry the same buyer identity (JWT subject under bearer auth).
+        """
+        return self._call_payment_intent(
+            "initiate_payment_intent",
+            user_id,
+            paymentIntentId=payment_intent_id,
+            clientToken=client_token if client_token is not None else str(uuid.uuid4()),
+        )
+
+    def authorize_payment_intent(
+        self,
+        payment_intent_id: str,
+        partner_callback_result: Optional[str] = None,
+        user_id: Optional[str] = None,
+        client_token: Optional[str] = None,
+    ) -> AuthorizePaymentIntentResult:
+        """Authorize from a deterministic backend, retaining intent and capture.
+
+        An INSTANT capture can be pending while the intent remains INITIATED.
+        Decline and reauthorization states are returned unchanged. Callback data is
+        sensitive. Reuse the caller token and buyer identity for application retries.
+        """
+        return self._call_payment_intent(
+            "authorize_payment_intent",
+            user_id,
+            paymentIntentId=payment_intent_id,
+            **({"partnerCallbackResult": partner_callback_result} if partner_callback_result is not None else {}),
+            clientToken=client_token if client_token is not None else str(uuid.uuid4()),
+        )
+
+    def capture_payment_intent(
+        self,
+        payment_intent_id: str,
+        *,
+        client_token: str,
+        capture_amount: Optional[Union[PaymentIntentAmount, Dict[str, Any]]] = None,
+        user_id: Optional[str] = None,
+    ) -> CapturePaymentIntentResult:
+        """Capture from a deterministic backend, retaining intent and capture.
+
+        The caller MUST persist a nonempty token and reuse it after timeouts and
+        application retries. A new token requests a new capture. Pending captures
+        are not settlement. Omit capture_amount to request the remaining amount;
+        supplied decimal strings and currency are preserved. IAM callers carry the
+        original buyer user_id; bearer auth uses the JWT subject.
+        """
+        if not isinstance(client_token, str) or not client_token.strip():
+            raise ValueError("client_token must be a nonempty caller-owned capture idempotency token")
+        return self._call_payment_intent(
+            "capture_payment_intent",
+            user_id,
+            paymentIntentId=payment_intent_id,
+            clientToken=client_token,
+            **({"captureAmount": capture_amount} if capture_amount is not None else {}),
+        )
+
+    def cancel_payment_intent(
+        self,
+        payment_intent_id: str,
+        user_id: Optional[str] = None,
+        client_token: Optional[str] = None,
+    ) -> PaymentIntent:
+        """Cancel and return the inner intent; the service enforces state conflicts.
+
+        Reuse a caller token and the original buyer identity for application
+        retries. Bearer auth uses the JWT subject.
+        """
+        return self._call_payment_intent(
+            "cancel_payment_intent",
+            user_id,
+            paymentIntentId=payment_intent_id,
+            clientToken=client_token if client_token is not None else str(uuid.uuid4()),
+        )["paymentIntent"]
 
     def process_payment(
         self,

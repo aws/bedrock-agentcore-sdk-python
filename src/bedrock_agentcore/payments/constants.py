@@ -37,13 +37,18 @@ class PaymentConnectorType(Enum):
 
     COINBASE_CDP = "CoinbaseCDP"
     STRIPE_PRIVY = "StripePrivy"
+    AWS_BILLING = "AwsBilling"
+
+    STRIPE = "Stripe"
+    PAYPAL = "PayPal"
+    AMAZON_PAY = "AmazonPay"
 
 
 class PaymentConnectorProvisionMode(Enum):
     """Payment connector provisioning modes.
 
-    MANUAL (the default) requires the caller to supply the credential provider
-    configuration up front. QUICK_CREATE lets the service orchestrate OAuth
+    MANUAL (the default) uses caller-supplied credential provider configuration,
+    except credential-free AWS Billing. QUICK_CREATE lets the service orchestrate OAuth
     consent and provision the credential provider on the caller's behalf.
     """
 
@@ -145,3 +150,60 @@ MPP_SOLANA_NETWORK_ALIASES = {
     "testnet": "solana-testnet",
 }
 MPP_SOLANA_DEFAULT_NETWORK = "mainnet"
+
+
+class CaptureStrategy(str, Enum):
+    """When a merchant checkout captures funds."""
+
+    INSTANT = "INSTANT"
+    FUTURE = "FUTURE"
+    SETUP = "SETUP"
+
+
+class AmountMode(str, Enum):
+    """Whether the checkout total is an exact amount or cumulative ceiling."""
+
+    EXACT = "EXACT"
+    UPTO = "UPTO"
+
+
+class PaymentIntentCurrency(str, Enum):
+    """Target checkout currencies; deployed provider support must be verified."""
+
+    USD = "USD"
+    EUR = "EUR"
+
+
+class PaymentIntentStatus(str, Enum):
+    """Intent states, distinct from the status of an individual capture."""
+
+    CREATED = "CREATED"
+    INITIATED = "INITIATED"
+    AUTHORIZED = "AUTHORIZED"
+    PARTIALLY_CAPTURED = "PARTIALLY_CAPTURED"
+    CAPTURED = "CAPTURED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    SAVE_PENDING = "SAVE_PENDING"
+    SAVED = "SAVED"
+    SAVE_FAILED = "SAVE_FAILED"
+    REAUTH_REQUIRED = "REAUTH_REQUIRED"
+    PAYMENT_DECLINED = "PAYMENT_DECLINED"
+
+
+class BuyerApprovalStatus(str, Enum):
+    """Approval state for the current immutable intent version."""
+
+    BUYER_APPROVAL_REQUIRED = "BUYER_APPROVAL_REQUIRED"
+    BUYER_APPROVAL_IN_PROGRESS = "BUYER_APPROVAL_IN_PROGRESS"
+    BUYER_APPROVAL_CONFIRMED = "BUYER_APPROVAL_CONFIRMED"
+    BUYER_APPROVAL_REJECTED = "BUYER_APPROVAL_REJECTED"
+    BUYER_APPROVAL_EXPIRED = "BUYER_APPROVAL_EXPIRED"
+
+
+class CaptureStatus(str, Enum):
+    """Capture settlement states. CAPTURE_PENDING is not settled."""
+
+    CAPTURE_PENDING = "CAPTURE_PENDING"
+    CAPTURED = "CAPTURED"
+    FAILED = "FAILED"
