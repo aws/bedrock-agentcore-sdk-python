@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.30.0] - 2026-12-01
+
+### Other Changes
+- feat(runtime): provide execution role credentials decorated with the workload identity (#767) (2b6480c)
+- ci(release): use a conventional title for release PRs (#766) (812e213)
+- fix(runtime): bind hook ports to the serving host (#758) (772c4f9)
+
 ## [1.29.0] - 2026-11-30
 
 ### Other Changes
