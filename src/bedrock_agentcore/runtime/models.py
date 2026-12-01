@@ -95,10 +95,14 @@ REQUEST_ID_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Request-Id"
 ACCESS_TOKEN_HEADER = "WorkloadAccessToken"  # nosec
 IDENTITY_WAT_HEADER = "X-Amz-Bedrock-AgentCore-Identity-WAT"  # nosec
 OAUTH2_CALLBACK_URL_HEADER = "OAuth2CallbackUrl"
+WORKLOAD_IDENTITY_CONTEXT_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context"  # nosec
 AUTHORIZATION_HEADER = "Authorization"
 CUSTOM_HEADER_PREFIX = "X-Amzn-Bedrock-AgentCore-Runtime-Custom-"
 WARMUP_TYPE_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type"
 AGENTCORE_RUNTIME_URL_ENV = "AGENTCORE_RUNTIME_URL"
+
+# Value of AWS_EXECUTION_ENV inside an AgentCore Runtime container.
+AGENTCORE_RUNTIME_EXECUTION_ENV = "AWS_BedrockAgentCore_Runtime"
 
 # Headers that cannot be forwarded to agent code.
 # Source: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-header-allowlist.html

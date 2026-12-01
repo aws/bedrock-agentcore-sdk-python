@@ -57,6 +57,13 @@ from .models import (
 )
 from .tracing import _ensure_baggage_processor_registered
 from .utils import convert_complex_objects
+from .workload_identity_credentials import (
+    WorkloadIdentityContextError,
+    _aprepare_workload_identity_credentials,
+    _capture_workload_identity_context,
+    _install_workload_identity_credentials,
+    _read_workload_identity_context,
+)
 
 # Sentinel so we only parse OTEL_RESOURCE_ATTRIBUTES once per process.
 _UNRESOLVED = object()
@@ -240,7 +247,13 @@ class _Hook:
 
 
 class BedrockAgentCoreApp(Starlette):
-    """Bedrock AgentCore application class that extends Starlette for AI agent deployment."""
+    """Bedrock AgentCore application class that extends Starlette for AI agent deployment.
+
+    On AgentCore Runtime, import ``bedrock_agentcore`` before creating boto3 clients, so
+    their AWS calls use the execution role credentials decorated with the agent's
+    workload identity. Clients created before the import keep the execution role
+    credentials.
+    """
 
     def __init__(
         self,
@@ -324,6 +337,8 @@ class BedrockAgentCoreApp(Starlette):
         # In the managed runtime ADOT sets up the TracerProvider before __init__ runs,
         # so this call lands on the real provider rather than the no-op default.
         _ensure_baggage_processor_registered()
+        # Backstop for the install done when the runtime package is imported.
+        _install_workload_identity_credentials()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve the app, or answer 503 if a hook has its own port but the hook servers aren't running.
@@ -679,6 +694,9 @@ class BedrockAgentCoreApp(Starlette):
 
             session_id = headers.get(SESSION_HEADER)
             BedrockAgentCoreContext.set_request_context(request_id, session_id)
+            encrypted_context = _read_workload_identity_context(headers)
+            BedrockAgentCoreContext._set_workload_identity_context(encrypted_context)
+            _capture_workload_identity_context(encrypted_context, session_id)
 
             agent_identity_token = headers.get(IDENTITY_WAT_HEADER) or headers.get(ACCESS_TOKEN_HEADER)
             if agent_identity_token:
@@ -744,6 +762,9 @@ class BedrockAgentCoreApp(Starlette):
                 request_headers=req_headers,
                 request=request,  # Pass through the Starlette request object
             )
+        except WorkloadIdentityContextError:
+            # Fail the request rather than run it with credentials that are not its own.
+            raise
         except Exception as e:
             self.logger.warning("Failed to build request context: %s: %s", type(e).__name__, e)
             request_id = str(uuid.uuid4())
@@ -806,7 +827,12 @@ class BedrockAgentCoreApp(Starlette):
             return False
 
     async def _handle_invocation(self, request):
-        request_context = self._build_request_context(request)
+        try:
+            request_context = self._build_request_context(request)
+            # Exchange the workload identity context, when needed, before the handler's first AWS call.
+            await _aprepare_workload_identity_credentials()
+        except WorkloadIdentityContextError as e:
+            return JSONResponse({"error": str(e)}, status_code=500)
 
         start_time = time.time()
 
@@ -932,7 +958,12 @@ class BedrockAgentCoreApp(Starlette):
 
     async def _handle_websocket(self, websocket: WebSocket):
         """Handle WebSocket connections."""
-        request_context = self._build_request_context(websocket)
+        try:
+            request_context = self._build_request_context(websocket)
+            await _aprepare_workload_identity_credentials()
+        except WorkloadIdentityContextError:
+            await websocket.close(code=1011)
+            return
 
         try:
             handler = self._websocket_handler
