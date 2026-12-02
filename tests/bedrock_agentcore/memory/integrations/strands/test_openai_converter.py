@@ -1,7 +1,9 @@
 """Tests for OpenAIConverseConverter."""
 
 import json
+import logging
 
+import pytest
 from strands.types.session import SessionMessage
 
 from bedrock_agentcore.memory.integrations.strands.converters import OpenAIConverseConverter
@@ -145,3 +147,63 @@ def test_openai_converter_returns_empty_for_empty_or_none_text_content():
 def test_openai_converter_detects_oversized_payload():
     oversized_payload = ("x" * 100000, "assistant")
     assert OpenAIConverseConverter.exceeds_conversational_limit(oversized_payload) is True
+
+
+def _stored_openai_event(role, text):
+    return {
+        "payload": [
+            {
+                "conversational": {
+                    "role": role.upper(),
+                    "content": {"text": json.dumps({"role": role, "content": text})},
+                }
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "poison_event",
+    [
+        # A dict blob (the shape in AgentCoreMemoryClient.create_blob_event's docstring example):
+        # json.loads raises TypeError, previously escaping events_to_messages (issue #751).
+        pytest.param({"payload": [{"blob": {"note": "x"}}]}, id="dict-blob"),
+        # A JSON list of length 2 whose first element is not a string:
+        # json.loads(blob_data[0]) raises TypeError, previously escaping (issue #751).
+        pytest.param({"payload": [{"blob": "[3, 4]"}]}, id="non-message-blob"),
+        # Deeply nested conversational text: json.loads raises RecursionError,
+        # previously escaping (issue #751).
+        pytest.param(
+            {
+                "payload": [
+                    {
+                        "conversational": {
+                            "role": "USER",
+                            "content": {"text": "[" * 100000 + "]" * 100000},
+                        }
+                    }
+                ]
+            },
+            id="deeply-nested-conversational",
+        ),
+    ],
+)
+def test_openai_converter_skips_unparseable_event_and_restores_the_rest(poison_event):
+    history = [_stored_openai_event("assistant", "hi there"), _stored_openai_event("user", "hello")]
+    events = [poison_event] + history
+
+    restored = OpenAIConverseConverter.events_to_messages(events)
+
+    assert len(restored) == 2
+    assert [m.message["content"][0]["text"] for m in restored] == ["hello", "hi there"]
+
+
+def test_openai_converter_skips_unparseable_blob_without_logging_its_content(caplog):
+    event = {"eventId": "evt-123", "payload": [{"blob": {"note": "secret-part"}}]}
+
+    with caplog.at_level(logging.ERROR):
+        restored = OpenAIConverseConverter.events_to_messages([event])
+
+    assert restored == []
+    assert "evt-123" in caplog.text
+    assert "secret-part" not in caplog.text

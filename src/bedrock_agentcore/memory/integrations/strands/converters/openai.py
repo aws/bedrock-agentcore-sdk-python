@@ -164,8 +164,8 @@ class OpenAIConverseConverter:
                     conv = payload_item["conversational"]
                     try:
                         openai_msg = json.loads(conv["content"]["text"])
-                    except (json.JSONDecodeError, KeyError, ValueError):
-                        logger.error("Failed to parse conversational payload as OpenAI message")
+                    except (json.JSONDecodeError, KeyError, TypeError, ValueError, RecursionError):
+                        logger.error("Failed to parse conversational payload in event %s", event.get("eventId"))
                         continue
 
                 elif "blob" in payload_item:
@@ -173,8 +173,8 @@ class OpenAIConverseConverter:
                         blob_data = json.loads(payload_item["blob"])
                         if isinstance(blob_data, (tuple, list)) and len(blob_data) == 2:
                             openai_msg = json.loads(blob_data[0])
-                    except (json.JSONDecodeError, ValueError):
-                        logger.error("Failed to parse blob payload: %s", payload_item)
+                    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+                        logger.error("Failed to parse blob payload in event %s", event.get("eventId"))
                         continue
 
                 if openai_msg and isinstance(openai_msg, dict):
