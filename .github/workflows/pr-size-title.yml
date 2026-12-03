@@ -1,18 +1,17 @@
 name: PR Size and Title
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main, feat/**]
     types: [opened, edited, synchronize, reopened]
 
 permissions:
   contents: read
   pull-requests: write
-  statuses: write
 
 jobs:
   call:
-    uses: aws/agentcore-devx-devtools/.github/workflows/reusable-pr-size-title.yml@458c0a684af0f9e3a013ec05cd23851def4f9cab
+    uses: aws/agentcore-devx-devtools/.github/workflows/reusable-pr-size-title.yml@aab0dea311bb3aea2818fa7ca4fe00529694a63d
     with:
       runner: ubuntu
     secrets: inherit
