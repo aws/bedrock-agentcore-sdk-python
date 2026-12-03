@@ -5,7 +5,7 @@ on:
     branches: [ main ]
     tags:
       - 'v*'
-  pull_request_target:
+  pull_request:
     branches: [ main ]
     types: [opened, synchronize, reopened]
 
@@ -21,7 +21,7 @@ jobs:
     # would always route to manual-approval, blocking auto-merge indefinitely.
     # Dependabot PRs are validated by ci.yml (lint, test, build) which are
     # the required status checks in the main-status-checks Ruleset.
-    if: github.actor != 'dependabot[bot]'
+    if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     outputs:
       approval-env: ${{ steps.collab-check.outputs.result }}
       should-run: ${{ steps.safety-check.outputs.result }}
