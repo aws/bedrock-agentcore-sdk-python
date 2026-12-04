@@ -1821,7 +1821,26 @@ class TestSession:
 
                 assert result == mock_turns
                 # Updated to match the new method signature with max_results=None (auto-calculated)
-                mock_get_turns.assert_called_once_with("user-123", "session-456", 3, None, None, None)
+                mock_get_turns.assert_called_once_with("user-123", "session-456", 3, None, False, None)
+
+    def test_session_get_last_k_turns_branch_sends_bool_include_parent_branches(self):
+        """MemorySession.get_last_k_turns(branch_name=...) must send a bool includeParentBranches."""
+        with patch("boto3.Session") as mock_session_class:
+            mock_session = MagicMock()
+            mock_session.region_name = "us-west-2"
+            mock_session.client.return_value = MagicMock()
+            mock_session_class.return_value = mock_session
+
+            manager = MemorySessionManager(memory_id="testMemory-1234567890", region_name="us-west-2")
+            manager._data_plane_client.list_events.return_value = {"events": []}
+            session = MemorySession(
+                memory_id="testMemory-1234567890", actor_id="user-123", session_id="session-456", manager=manager
+            )
+
+            session.get_last_k_turns(k=2, branch_name="feature")
+
+            branch_filter = manager._data_plane_client.list_events.call_args.kwargs["filter"]["branch"]
+            assert branch_filter == {"name": "feature", "includeParentBranches": False}
 
     def test_session_get_event_delegation(self):
         """Test MemorySession.get_event delegates to manager."""
