@@ -1233,7 +1233,7 @@ class MemorySession(DictWrapper):
         self,
         k: int = 5,
         branch_name: Optional[str] = None,
-        include_parent_branches: Optional[bool] = None,
+        include_parent_branches: bool = False,
         max_results: Optional[int] = None,
     ) -> List[List[EventMessage]]:
         """Delegates to manager.get_last_k_turns."""
