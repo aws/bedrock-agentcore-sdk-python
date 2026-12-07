@@ -252,3 +252,51 @@ jobs:
 - [Bedrock AgentCore Documentation](https://docs.aws.amazon.com/bedrock/latest/userguide/)
 - [Payment Control Plane API Reference](https://docs.aws.amazon.com/bedrock/latest/userguide/payment-api/)
 - [AWS SDK for Python (Boto3)](https://boto3.amazonaws.com/v1/documentation/api/latest/index.html)
+
+
+## Merchant checkout validation
+
+The intent wrapper adds Create, Get, CreateBuyerApprovalUrl, Initiate, Authorize,
+Capture and Cancel. Amounts remain decimal strings in USD or EUR. Amazon Pay
+merchant regions NA/EU are independent of payment currency and AWS region. JP is
+not supported for this release.
+
+Offline generated-client tests exercise real botocore serialization, response
+parsing, IAM/JWT headers, refresh on transport retries, caller-owned capture tokens,
+structured partner data and each provider's inline/external secret input. They use
+dummy credentials and intercept HTTP locally:
+
+```bash
+uv run --frozen pytest tests_integ/payments/test_payment_intent_contract.py -q
+```
+
+They require `botocore` 1.44.15 or later. Do not hand-edit generated models to pass
+them. Passing these tests does not establish deployed service, CFN or PSP capability.
+
+The opt-in sandbox test creates an unapproved intent, reads it, checks a second
+buyer's access and early-initiate denial, and cancels in `finally`. Configure a
+sandbox connector and two distinct application buyer IDs:
+
+```bash
+export PAYMENTS_CHECKOUT_SANDBOX=1
+export PAYMENTS_CHECKOUT_MANAGER_ARN=...
+export PAYMENTS_CHECKOUT_CONNECTOR_ID=...
+export PAYMENTS_CHECKOUT_BUYER_ID=...
+export PAYMENTS_CHECKOUT_OTHER_BUYER_ID=...
+export PAYMENTS_CHECKOUT_REGION=...
+uv run --frozen pytest tests_integ/payments/test_merchant_checkout.py -q
+```
+
+Use the ordinary AWS credential chain and service-specific endpoint overrides.
+Run for every supported provider and AWS Region. Browser approval/rejection/expiry, authorized and pending/partial
+captures, same-token provider-charge verification, cancellation races, and Stripe
+SETUP/UPTO still require sandbox acceptance with browser and PSP support.
+
+`examples/payments/merchant_checkout.py` supplies role-separated application
+functions. Give the agent role only Create/Get/Cancel/CreateBuyerApprovalUrl;
+Initiate/Authorize/Capture belong to a separate deterministic backend role. The UI
+consumes approval/PSP data; never log it or let the agent redeem an approval URL.
+Persist each logical mutation token before its first call. Reusing a capture token
+retries that capture; a new token requests another capture. Fulfillment requires
+settled status, not HTTP success or CAPTURE_PENDING. AWS Billing runtime handling
+is a separate integration pending its seller-header and offer-selection contract.
