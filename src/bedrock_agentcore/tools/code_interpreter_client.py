@@ -37,6 +37,11 @@ def _to_dict(obj):
     return obj
 
 
+def _disable_invoke_retry(**kwargs: Any) -> bool:
+    """Disable automatic botocore retries for InvokeCodeInterpreter."""
+    return False
+
+
 class CodeInterpreter:
     """Client for interacting with the AWS Code Interpreter sandbox service.
 
@@ -78,7 +83,11 @@ class CodeInterpreter:
     """
 
     def __init__(
-        self, region: str, session: Optional[boto3.Session] = None, integration_source: Optional[str] = None
+        self,
+        region: str,
+        session: Optional[boto3.Session] = None,
+        integration_source: Optional[str] = None,
+        boto_client_config: Optional[Config] = None,
     ) -> None:
         """Initialize a Code Interpreter client for the specified AWS region.
 
@@ -88,6 +97,13 @@ class CodeInterpreter:
             integration_source (Optional[str]): Framework integration identifier
                 for telemetry (e.g., 'langchain', 'crewai'). Used to track
                 customer acquisition from different integrations.
+            boto_client_config (Optional[Config]): Optional botocore client
+                configuration for the data-plane client (e.g., custom
+                ``read_timeout`` or ``retries``). When ``retries`` is not
+                explicitly configured, automatic retries are disabled for
+                ``invoke_code_interpreter`` to prevent re-executing
+                non-idempotent commands on read timeouts, while session
+                lifecycle operations keep default retries.
         """
         self.region = region
         self.logger = logging.getLogger(__name__)
@@ -102,8 +118,17 @@ class CodeInterpreter:
         # Control plane config (no special timeout)
         control_config = Config(user_agent_extra=user_agent_extra)
 
-        # Data plane config (preserve existing read_timeout)
-        data_config = Config(read_timeout=300, user_agent_extra=user_agent_extra)
+        # Data plane config (default read_timeout=300, overridable via boto_client_config)
+        if boto_client_config is not None:
+            existing_user_agent = getattr(boto_client_config, "user_agent_extra", None)
+            combined_user_agent = (
+                f"{existing_user_agent} {user_agent_extra}" if existing_user_agent else user_agent_extra
+            )
+            data_config = (
+                Config(read_timeout=300).merge(boto_client_config).merge(Config(user_agent_extra=combined_user_agent))
+            )
+        else:
+            data_config = Config(read_timeout=300, user_agent_extra=user_agent_extra)
 
         # Control plane client — let boto3 resolve endpoint natively (includes region validation).
         # Only pass endpoint_url when an environment override is set.
@@ -117,6 +142,14 @@ class CodeInterpreter:
         if DP_ENDPOINT_OVERRIDE:
             dp_kwargs["endpoint_url"] = DP_ENDPOINT_OVERRIDE
         self.data_plane_client = session.client("bedrock-agentcore", **dp_kwargs)
+
+        # Prevent botocore from retrying non-idempotent InvokeCodeInterpreter calls
+        # (e.g. executeCommand) on read timeouts unless the caller explicitly configured retries.
+        if boto_client_config is None or not boto_client_config.retries:
+            self.data_plane_client.meta.events.register_first(
+                "needs-retry.bedrock-agentcore.InvokeCodeInterpreter",
+                _disable_invoke_retry,
+            )
 
         self._identifier = None
         self._session_id = None
@@ -805,7 +838,10 @@ class CodeInterpreter:
 
 @contextmanager
 def code_session(
-    region: str, session: Optional[boto3.Session] = None, identifier: Optional[str] = None
+    region: str,
+    session: Optional[boto3.Session] = None,
+    identifier: Optional[str] = None,
+    boto_client_config: Optional[Config] = None,
 ) -> Generator[CodeInterpreter, None, None]:
     """Context manager for creating and managing a code interpreter session.
 
@@ -813,6 +849,8 @@ def code_session(
         region (str): AWS region.
         session (Optional[boto3.Session]): Optional boto3 session.
         identifier (Optional[str]): Interpreter identifier (system or custom).
+        boto_client_config (Optional[Config]): Optional botocore client
+            configuration for the data-plane client.
 
     Yields:
         CodeInterpreter: An initialized and started code interpreter client.
@@ -827,7 +865,10 @@ def code_session(
         ...     # Secure data analysis
         ...     pass
     """
-    client = CodeInterpreter(region, session=session)
+    client_kwargs: Dict[str, Any] = {"session": session}
+    if boto_client_config is not None:
+        client_kwargs["boto_client_config"] = boto_client_config
+    client = CodeInterpreter(region, **client_kwargs)
     if identifier is not None:
         client.start(identifier=identifier)
     else:
