@@ -651,7 +651,7 @@ class MemorySessionManager:
                     "memoryId": self._memory_id,
                     "actorId": actor_id,
                     "sessionId": session_id,
-                    "maxResults": min(100, max_results - len(all_events)),
+                    "maxResults": 100,
                     "includePayloads": include_payload,
                 }
 
@@ -675,12 +675,6 @@ class MemorySessionManager:
                 response = self._data_plane_client.list_events(**params)
 
                 events = response.get("events", [])
-
-                # If no events returned, break to prevent infinite loop
-                if not events:
-                    logger.debug("No more events returned, ending pagination")
-                    break
-
                 all_events.extend([Event(event) for event in events])
 
                 next_token = response.get("nextToken")
