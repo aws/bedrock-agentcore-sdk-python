@@ -83,6 +83,32 @@ jobs:
           name: codecov-umbrella
           fail_ci_if_error: false
 
+  local-browser:
+    name: Browser tools against local Chromium
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: '3.10'
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Install dependencies with uv
+        run: |
+          uv sync --dev
+          uv run playwright install --with-deps chromium
+
+      - name: Run the local Chromium tier
+        run: uv run pytest tests/bedrock_agentcore/tools/integrations/local_browser --no-cov -v
+
   build:
     name: Build Distribution
     runs-on: ubuntu-latest
