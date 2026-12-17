@@ -509,6 +509,19 @@ async def test_new_tab_timeout_keeps_tab(fake, driver):
     assert (await driver.list_tabs())["tabs"]["kept"]["active"]
 
 
+async def test_new_tab_timeout_while_opening_its_interrupt_session_keeps_the_tab(fake, driver, monkeypatch):
+    await driver.list_tabs()
+    short(driver, 0.2)
+    monkeypatch.setattr(_limits, "CDP_OPEN_SECONDS", 2.0)
+    gate = Gate()
+    fake.browser.context.cdp_hook = _hang(gate)
+    with pytest.raises(RuntimeError) as e:
+        await driver.new_tab("kept")
+    assert str(e.value) == timeout_message("new_tab", 0.2) + " The new tab kept was kept."
+    assert (await driver.list_tabs())["tabs"]["kept"]["active"]
+    gate.open()
+
+
 async def test_probe_runs_when_interrupt_times_out_and_detects_freeze(fake, driver):
     await driver.list_tabs()
     short(driver, 0.2)

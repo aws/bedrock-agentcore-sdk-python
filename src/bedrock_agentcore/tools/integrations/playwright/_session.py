@@ -142,8 +142,11 @@ class Session:
         if tab_id in self.tabs:
             raise RuntimeError(f"Tab '{tab_id}' already exists.")
 
-    async def open_tab(self, tab_id: Optional[str]) -> Tab:
-        """Open a page as ``tab_id`` (already checked to be free; ``None``: keep ``tab_<n>``), make it active."""
+    async def open_tab(self, tab_id: Optional[str], opened: Optional[list[str]] = None) -> Tab:
+        """Open a page as ``tab_id`` (already checked to be free; ``None``: keep ``tab_<n>``), make it active.
+
+        The id is appended to ``opened`` as soon as the tab is active, before waiting for its interrupt session.
+        """
         if tab_id is not None:
             self._used.add(tab_id)
         page = await self.context.new_page()
@@ -155,6 +158,8 @@ class Session:
         if tab_id is not None:
             self._rename(tab, tab_id)
         self.active = tab.id
+        if opened is not None:
+            opened.append(tab.id)
         if tab.opened is not None:
             await asyncio.wait({tab.opened}, timeout=_limits.CDP_OPEN_SECONDS)
         return tab

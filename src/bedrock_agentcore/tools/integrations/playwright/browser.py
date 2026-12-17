@@ -611,8 +611,7 @@ class _Core:
         if tab_id is not None:
             session.check_new_id(tab_id)
         previous = session.active
-        tab = await session.open_tab(tab_id)
-        opened.append(tab.id)
+        tab = await session.open_tab(tab_id, opened)
         payload: dict[str, Any] = {"tab_id": tab.id, "message": f"Created tab {tab.id} and made it active"}
         if url is not None:
             try:
