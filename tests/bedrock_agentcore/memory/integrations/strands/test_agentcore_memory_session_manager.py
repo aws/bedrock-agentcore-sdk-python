@@ -464,12 +464,65 @@ class TestAgentCoreMemorySessionManager:
         assert result is None
 
     def test_read_agent_exception(self, session_manager, mock_memory_client):
-        """Test reading an agent when exception occurs."""
+        """Test that a failed read raises instead of reporting a missing agent (#786)."""
         mock_memory_client.list_events.side_effect = Exception("API Error")
 
-        result = session_manager.read_agent("test-session-456", "test-agent-123")
+        with pytest.raises(SessionException, match="Failed to read agent test-agent-123: API Error"):
+            session_manager.read_agent("test-session-456", "test-agent-123")
 
-        assert result is None
+    def test_read_agent_client_error_raises(self, session_manager, mock_memory_client):
+        """Test that a ListEvents ClientError escapes read_agent, chained to the SessionException (#786)."""
+        error = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}},
+            "ListEvents",
+        )
+        mock_memory_client.list_events.side_effect = error
+
+        with pytest.raises(SessionException, match="AccessDeniedException") as exc_info:
+            session_manager.read_agent("test-session-456", "test-agent-123")
+
+        assert exc_info.value.__cause__ is error
+
+    def test_read_agent_empty_payload_returns_none(self, session_manager, mock_memory_client):
+        """Test that an agent event with no payload still reads as no agent."""
+        mock_memory_client.list_events.return_value = [{"eventId": "event-1", "payload": []}]
+
+        assert session_manager.read_agent("test-session-456", "test-agent-123") is None
+
+    def test_initialize_does_not_overwrite_agent_when_read_fails(self, session_manager, mock_memory_client):
+        """Test that a failed agent read stops initialize before it writes a new agent state (#786)."""
+        session_manager.session_repository = session_manager
+        session_manager._latest_agent_message = {}
+        session_manager._is_new_session = False
+        mock_memory_client.list_events.side_effect = ClientError(
+            {"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}},
+            "ListEvents",
+        )
+        agent = Agent(agent_id="test-agent-123")
+
+        with pytest.raises(SessionException, match="ThrottlingException"):
+            session_manager.initialize(agent)
+
+        mock_memory_client.create_event.assert_not_called()
+        mock_memory_client.gmdp_client.create_event.assert_not_called()
+
+    def test_initialize_raises_when_message_read_fails(self, session_manager, mock_memory_client):
+        """Test that a failed message read is not restored as an empty conversation (#786)."""
+        session_manager.session_repository = session_manager
+        session_manager._latest_agent_message = {}
+        session_manager._is_new_session = False
+        agent = Agent(agent_id="test-agent-123")
+        saved_agent = json.dumps(SessionAgent.from_agent(agent).to_dict())
+        mock_memory_client.list_events.side_effect = [
+            [{"eventId": "event-1", "payload": [{"blob": saved_agent}]}],
+            ClientError({"Error": {"Code": "AccessDeniedException", "Message": "kms"}}, "ListEvents"),
+        ]
+
+        with pytest.raises(SessionException, match="Failed to list messages"):
+            session_manager.initialize(agent)
+
+        mock_memory_client.create_event.assert_not_called()
+        mock_memory_client.gmdp_client.create_event.assert_not_called()
 
     def test_update_agent(self, session_manager, mock_memory_client):
         """Test updating an agent."""
@@ -732,12 +785,57 @@ class TestAgentCoreMemorySessionManager:
             session_manager.list_messages("wrong-session-id", "test-agent-123")
 
     def test_list_messages_exception(self, session_manager, mock_memory_client):
-        """Test listing messages when exception occurs."""
-        mock_memory_client.list_events.side_effect = Exception("API Error")
+        """Test that a failed read raises instead of returning an empty conversation (#786)."""
+        error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "ListEvents")
+        mock_memory_client.list_events.side_effect = error
 
-        messages = session_manager.list_messages("test-session-456", "test-agent-123")
+        with pytest.raises(SessionException, match="Failed to list messages") as exc_info:
+            session_manager.list_messages("test-session-456", "test-agent-123")
 
-        assert len(messages) == 0
+        assert exc_info.value.__cause__ is error
+
+    @staticmethod
+    def _messages_with_tool_turns():
+        """Six saved messages; the first exchange (indexes 1 and 2) is tool-only."""
+        tool_use = {"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {}}}
+        tool_result = {"toolResult": {"toolUseId": "t1", "content": [{"text": "42"}], "status": "success"}}
+        contents = [
+            ("user", [{"text": "first question"}]),
+            ("assistant", [tool_use]),
+            ("user", [tool_result]),
+            ("assistant", [{"text": "first answer"}]),
+            ("user", [{"text": "second question"}]),
+            ("assistant", [{"text": "second answer"}]),
+        ]
+        return [
+            SessionMessage(message={"role": role, "content": content}, message_id=i)
+            for i, (role, content) in enumerate(contents)
+        ]
+
+    def test_list_messages_filter_offset_counts_tool_messages(self, agentcore_config, mock_memory_client):
+        """Test that the offset skips saved messages before tool context is stripped (#786).
+
+        Strands passes the conversation manager's removed_message_count, which counts tool-only messages.
+        """
+        config = agentcore_config.model_copy(update={"filter_restored_tool_context": True})
+        manager = _create_session_manager(config, mock_memory_client)
+        manager.converter = Mock()
+        manager.converter.events_to_messages.return_value = self._messages_with_tool_turns()
+
+        messages = manager.list_messages("test-session-456", "test-agent-123", offset=4)
+
+        assert [m.message["content"][0]["text"] for m in messages] == ["second question", "second answer"]
+
+    def test_list_messages_filter_offset_with_limit(self, agentcore_config, mock_memory_client):
+        """Test that limit applies to the messages returned after filtering."""
+        config = agentcore_config.model_copy(update={"filter_restored_tool_context": True})
+        manager = _create_session_manager(config, mock_memory_client)
+        manager.converter = Mock()
+        manager.converter.events_to_messages.return_value = self._messages_with_tool_turns()
+
+        messages = manager.list_messages("test-session-456", "test-agent-123", limit=2, offset=1)
+
+        assert [m.message["content"][0]["text"] for m in messages] == ["first answer", "second question"]
 
     def test_load_long_term_memories_no_config(self, session_manager, test_agent):
         """Test loading long-term memories when no retrieval config is set."""
