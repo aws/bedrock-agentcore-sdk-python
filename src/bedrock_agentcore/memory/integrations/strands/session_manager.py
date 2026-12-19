@@ -450,6 +450,11 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
 
         Returns:
             Optional[SessionAgent]: The agent if found, None otherwise.
+
+        Raises:
+            SessionException: If the agent could not be read, for example because ListEvents failed.
+                A failed read is not reported as a missing agent, because Strands would then create a
+                new agent and overwrite the agent state already saved in the session.
         """
         if session_id != self.config.session_id:
             return None
@@ -476,9 +481,10 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
                 max_results=1,
             )
 
-            if events:
+            payload = (events[0].get("payload") or []) if events else []
+            if payload:
                 # A batched flush packs several snapshots into one event, oldest first.
-                agent_data = json.loads(events[0].get("payload", {})[-1].get("blob"))
+                agent_data = json.loads(payload[-1].get("blob"))
                 agent = SessionAgent.from_dict(agent_data)
                 # Cache the created_at timestamp to avoid re-fetching on updates
                 if agent.created_at:
@@ -495,7 +501,10 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
             )
             if events:
                 old_event = events[0]
-                agent_data = json.loads(old_event.get("payload", {})[0].get("blob"))
+                payload = old_event.get("payload") or []
+                if not payload:
+                    return None
+                agent_data = json.loads(payload[0].get("blob"))
                 agent = SessionAgent.from_dict(agent_data)
                 # Migrate: create new event with metadata, delete old
                 if self.persistence_mode is not PersistenceMode.NONE:
@@ -511,8 +520,8 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
 
             return None
         except Exception as e:
-            logger.error("Failed to read agent %s", e)
-            return None
+            logger.error("Failed to read agent %s: %s", agent_id, e)
+            raise SessionException(f"Failed to read agent {agent_id}: {e}") from e
 
     def update_agent(self, session_id: str, session_agent: SessionAgent, **kwargs: Any) -> None:
         """Update agent data.
@@ -787,7 +796,8 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
             list[SessionMessage]: list of messages for the agent.
 
         Raises:
-            SessionException: If session ID doesn't match configuration.
+            SessionException: If session ID doesn't match configuration, or if the messages could not be read,
+                for example because ListEvents failed. A failed read is not reported as an empty session.
         """
         if session_id != self.config.session_id:
             raise SessionException(f"Session ID mismatch: expected {self.config.session_id}, got {session_id}")
@@ -802,16 +812,21 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
                 max_results=max_results,
             )
             messages = self.converter.events_to_messages(events)
-            if self.config.filter_restored_tool_context:
-                messages = self._filter_restored_tool_context(messages)
-            if limit is not None:
-                return messages[offset : offset + limit]
-            else:
+            if not self.config.filter_restored_tool_context:
+                if limit is not None:
+                    return messages[offset : offset + limit]
                 return messages[offset:]
+
+            # Strands passes the conversation manager's removed_message_count as the offset. It counts the
+            # agent's messages with their tool calls and results, so skip those before stripping tool context.
+            messages = self._filter_restored_tool_context(messages[offset:])
+            if limit is not None:
+                return messages[:limit]
+            return messages
 
         except Exception as e:
             logger.error("Failed to list messages from AgentCore Memory: %s", e)
-            return []
+            raise SessionException(f"Failed to list messages: {e}") from e
 
     def _filter_restored_tool_context(self, messages: list[SessionMessage]) -> list[SessionMessage]:
         """Strip historical toolUse/toolResult context from restored messages."""
