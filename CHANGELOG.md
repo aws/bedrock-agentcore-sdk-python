@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.30.0] - 2026-12-01
+
+### Other Changes
+- feat(runtime): provide execution role credentials decorated with the workload identity (#767) (2b6480c)
+- ci(release): use a conventional title for release PRs (#766) (812e213)
+- fix(runtime): bind hook ports to the serving host (#758) (772c4f9)
+
+## [1.29.0] - 2026-11-30
+
+### Other Changes
+- ci: run CI/CD Pipeline on ubuntu-latest while CodeBuild PAT is broken (#764) (d129250)
+- feat(payments): add merchant credential providers, payment intent lifecycle and AWS Billing connectors (#763) (1355f59)
+
+## [1.28.0] - 2026-11-25
+
+### Other Changes
+- feat(runtime): add @app.warmup decorator for build warmup lifecycle hooks (#754) (62f8fc6)
+- ci: bump open-PR digest workflow pin to list every open PR (#753) (140321a)
+
 ## [1.27.0] - 2026-11-20
 
 ### Other Changes

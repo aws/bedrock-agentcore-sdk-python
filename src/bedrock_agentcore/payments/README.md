@@ -271,6 +271,79 @@ values.
 
 ---
 
+### Merchant checkout: Stripe, PayPal and Amazon Pay
+
+Merchant checkout uses payment intents on the existing `PaymentManager`. It does
+not need a crypto instrument or payment session. The installed generated boto3
+models and deployed service must support the target contract; SDK wrapper support
+alone does not establish regional or provider availability.
+
+Use `create_payment_manager_with_connector` with one of these credential shapes:
+
+| Vendor | Required credential values | One secret source | Optional |
+|---|---|---|---|
+| `Stripe` | — | `restricted_key` or `restricted_key_config` | `publishable_key` |
+| `PayPal` | `client_id`, `environment` | `client_secret` or `client_secret_config` | — |
+| `AmazonPay` | `merchant_id`, `store_id`, `environment`, `amazon_pay_region` | `authorization_token` or `authorization_token_config` | — |
+
+`environment` is `SANDBOX` or `LIVE`. Amazon Pay merchant region is `NA` or `EU`,
+independent of payment currency and AWS deployment region. `JP` is not supported
+for this release. A `*_config`
+reference is `{"secret_id": "your-secret-id-or-arn", "json_key": "credential"}`;
+both keys are required. Inline values use service-managed storage. External
+references remain customer-owned; the SDK neither reads nor deletes those secrets.
+For Stripe, the service enforces restricted-key validity and matching test/live
+mode of the optional publishable key. No signing key or public-key ID is accepted
+for Amazon Pay.
+
+Setup creates a provider, manager and connector, then optionally waits for READY.
+On failure it rolls back resources created by that invocation, including resources
+whose readiness polling failed. A conflicting preexisting name fails without
+updating or deleting that resource. Use the existing Identity update API explicitly
+when rotating or changing an existing provider's credentials.
+
+Create separate `PaymentManager` instances for the agent and deterministic backend,
+using separate IAM roles. The agent role may Create/Get/Cancel intents and create
+approval links for UI delivery. Only the backend role may Initiate/Authorize/Capture.
+Never let an agent open or redeem an approval URL, and never log approval responses,
+partner data, callback results or vendor secrets.
+
+| Method | Return value |
+|---|---|
+| `create_payment_intent(connector_id, strategy, checkout_details, ...)` | Inner `paymentIntent` |
+| `get_payment_intent(intent_id, ...)` | Inner `paymentIntent`, including captures |
+| `create_buyer_approval_url(intent_id, parent_origin, ...)` | Intent ID/version, URL and expiry |
+| `initiate_payment_intent(intent_id, ...)` | Partner reference and structured `partnerIntentData` |
+| `authorize_payment_intent(intent_id, ...)` | `paymentIntent` and optional `capture` |
+| `capture_payment_intent(intent_id, *, client_token, ...)` | `paymentIntent` and `capture` |
+| `cancel_payment_intent(intent_id, ...)` | Inner `paymentIntent` |
+
+All methods inherit the constructor's manager ARN, client configuration, agent-name
+header and IAM/JWT authentication. Carry the original buyer `user_id` on every IAM
+operation. JWT requests omit that field and use the JWT subject. `token_provider`
+refreshes through the existing request hook, including transport retries.
+
+Checkout money and unit prices stay decimal strings; USD and EUR, amount breakdowns,
+return URLs and optional reference IDs pass unchanged to the generated client.
+The service enforces arithmetic and provider-specific strategy rules. `INSTANT`
+captures during authorization; `FUTURE` authorizes before later capture; Stripe
+`SETUP` with `UPTO` saves a method for cumulative later charges. No application
+schedule or expiry window is promised by these wrappers.
+
+Persist a token before each logical mutation and reuse it for application retries.
+Capture requires a nonempty keyword-only `client_token`: a new token requests a
+new capture. All supplied tokens must also satisfy the generated model's constraints.
+`CAPTURE_PENDING` is not settlement. Preserve and inspect both intent and capture
+status; `PAYMENT_DECLINED` and `REAUTH_REQUIRED` remain returned states. Do not fulfill
+on HTTP success alone or generate a new token to poll a pending charge.
+
+The application functions in `examples/payments/merchant_checkout.py` show the
+role split and UI handoff without choosing a browser SDK integration. See
+`tests_integ/payments/README.md` for offline wire tests and sandbox acceptance gaps.
+Intent `PaymentError` exceptions expose `code` and `request_id` without echoing
+sensitive service/serializer details. Generic validation failures are not relabeled
+as payment declines.
+
 ### Creating a Payment Instrument
 
 Create a payment instrument for a user. Below is an example creating an Ethereum-compatible embedded crypto wallet:
@@ -982,3 +1055,163 @@ The plugin provides:
 - Built-in payment query tools for agents
 - Interrupt-based error handling for payment failures
 - Configurable auto-payment and tool allowlists
+
+## AWS Billing connector setup
+
+AWS Billing control-plane setup uses `PaymentConnectorType.AWS_BILLING` (`AwsBilling`).
+It needs no payment credential provider, OAuth consent, or Quick Create flow. The service
+uses its separately provisioned service-linked role; neither setup method creates that
+role or accepts a caller-selected billing role ARN. The payment manager still needs its
+existing execution role and authorizer configuration.
+
+```python
+from bedrock_agentcore.payments import PaymentClient, PaymentConnectorType
+
+client = PaymentClient(region_name="us-west-2")
+connector = client.create_payment_connector(
+    payment_manager_id="your-existing-payment-manager-id",
+    name="billing",
+    connector_type=PaymentConnectorType.AWS_BILLING.value,
+    client_token="persist-this-token-for-this-create-operation",
+)
+
+# Alternatively, create both resources with rollback on setup or readiness failure.
+resources = client.create_payment_manager_with_connector(
+    payment_manager_name="billing-manager",
+    payment_manager_description="AWS Billing payments",
+    authorizer_type="AWS_IAM",
+    role_arn="arn:aws:iam::123456789012:role/PaymentManagerExecutionRole",
+    payment_connector_config={"name": "billing", "aws_billing": True},
+    wait_for_ready=True,
+)
+```
+
+The one-step result contains `paymentManager` and `paymentConnector`, with no
+`credentialProvider`. Billing configuration rejects credential-provider, Quick Create,
+and billing-role fields before creating any resource. If setup fails, rollback attempts
+to delete only resources created by this invocation. The low-level method sends an
+explicit empty `credentialProviderConfigurations` list for generated-client compatibility.
+
+This is a control-plane addition only. AWS Billing `ProcessPayment`, seller headers,
+offer selection, payment instruments/sessions, and automatic framework handling are
+not implemented by this setup path; existing x402/MPP integrations are unchanged.
+The connector response model does not expose the billing role, so the SDK does not
+promise that role in returned connector details. Requires `boto3`/`botocore` 1.44.15 or
+later.
+
+## Invocation-bound payment intent tools
+
+`PaymentInvocationContext`, `PaymentIntentTools`, and `PaymentIntentTokens` are
+optional application adapters. Applications can bind payment intent actions to
+their authorized users while keeping workflow logic in the application. This helper
+wraps the existing payment intent operations, with the same provider, currency and
+approval constraints. The context parser accepts the CLI's top-level JSON keys; it does not authenticate the caller:
+
+| CLI flag | JSON key |
+|---|---|
+| `--payment-user-id` | `user_id` |
+| `--payment-intent-id` | `payment_intent_id` |
+| `--payment-instrument-id` | `payment_instrument_id` |
+| `--payment-session-id` | `payment_session_id` |
+
+```python
+from bedrock_agentcore.payments import PaymentInvocationContext
+
+# authenticated_user comes from verified application authentication/authorization,
+# independently of payload and any caller-controlled Runtime user header.
+context = PaymentInvocationContext.from_payload(
+    payload, authenticated_user_id=authenticated_user
+)
+```
+
+An omitted body `user_id` uses the application's independently authenticated user.
+If present, `user_id` must be nonblank and exactly match that authorized user.
+Intent IDs are not proof of ownership, approval, or settlement. Intent context
+cannot contain instrument/session IDs. Unrelated payload fields are ignored and the
+input is not mutated. Runtime identity/session headers are separate from payment
+user/session context.
+
+Create a fresh `PaymentIntentTools` and fresh framework tools for every invocation.
+Bind an authorized `PaymentManager`, context, connector, capture strategy, trusted
+`checkout_details`, parent origin, and application-persisted
+`PaymentIntentTokens(create=..., approval=..., cancel=...)`. None of these are
+model tool parameters. `checkout_details`, `merchant`, buyer approval fields and
+operation names remain the service contract; the helper does not rename them.
+Payment details are deep-copied at construction and before calls.
+Use a new helper and token set for a new logical payment. Repeated Create calls,
+including an invocation resuming an intent ID, inspect the same intent. A failed
+Create retries with the same token. The application must reload the same durable
+tokens and trusted payment details across invocation retries.
+
+The Strands tool factory returns only Create/Get/Cancel/approval-delivery tools:
+
+```python
+# Install bedrock-agentcore[strands-agents] for Strands.
+from bedrock_agentcore.payments.integrations.strands import create_payment_intent_tools
+tools = create_payment_intent_tools(intent_tools)
+# Pass tools to strands.Agent(model=application_model, tools=tools).
+```
+
+Agent-visible results allow only intent ID, intent/approval status, capture strategy,
+and individual capture IDs/statuses. Nested checkout details, partner data, URLs and
+callback values are excluded. A pending capture stays `CAPTURE_PENDING` independently
+of the intent's status; these summaries do not authorize fulfillment.
+
+Approval delivery requires an explicit synchronous `deliver_approval` application
+callback. It receives the full sensitive approval response and must route it only to
+that authenticated user's UI. The tool returns an ID and delivery acknowledgment,
+never the URL. No callback means no approval API call. Callback errors are redacted;
+retry delivery with the same persisted approval token. Async callbacks, including a
+sync callback returning an awaitable, fail closed. Do not send callback data through
+logs, model messages, or generic tool-response rendering.
+
+The tools cannot Initiate/Authorize/Capture, select another user/intent, override
+prices, or open approval URLs. They do not add or enforce IAM policies themselves:
+choose application roles permitting the intended operations, and invoke
+Initiate/Authorize/Capture directly through an appropriately authorized
+`PaymentManager`. Bearer credentials must represent the same application-authorized user. Actual backend/service permissions remain the
+authorization boundary.
+
+`examples/payments/payment_intent_invocation.py` is a runnable local wiring example with
+actual framework tools and an in-memory service double:
+
+```bash
+python examples/payments/payment_intent_invocation.py --framework strands
+```
+
+It demonstrates identity validation before client creation, payment-data loading
+or UI access, trusted payment/token loading, and a separate UI channel. It makes no AWS, model, or browser calls.
+`examples/payments/merchant_checkout.py` retains the separate backend lifecycle.
+Neither example replaces application authentication or constitutes deployed checkout
+acceptance.
+
+For legacy 402 invocation, call `context.legacy_config(template)` and construct a
+fresh existing Strands plugin or LangGraph middleware from the returned config.
+The template's user must be unset (JWT configuration) or match the authorized user.
+The copy preserves existing auth/policy/402 options, copies mutable collections,
+and replaces instrument/session IDs, clearing omitted IDs so a prior session cannot
+leak into a new request. Each framework can then mutate its own auto-session state.
+No legacy payment processing behavior changes.
+
+For v0 CLI migration, pass `--payment-user-id` explicitly and use a headless JSON
+payload. Replace the old CLI `--auto-session` convenience by explicitly calling the
+existing SDK `PaymentManager.create_payment_session`, then pass the returned ID with
+`--payment-session-id`. Current v1 CLI does not have a payment session create command.
+Existing SDK lazy-session behavior remains available but is not silently substituted
+for the old CLI convenience.
+
+
+### Application diagnostics and safe logging
+
+Control-plane setup errors retain the original exception in `__cause__`, including
+service validation details such as an invalid role ARN. JWT token-provider failures
+also retain their original cause so application code can diagnose refresh failures.
+These causes can contain sensitive service or callback data: do not forward their
+tracebacks to model tools or log them without application redaction. PaymentClient's
+own error logs include only safe error codes, request IDs and locally validated field
+names. Payment intent tool errors keep generic messages while preserving a
+`PaymentError`'s `code` and `request_id` for application handling.
+
+`legacy_config` copies configuration collection containers but preserves the
+application's handler and callback instances, including their state and locks.
+Applications remain responsible for making shared handlers safe for concurrent use.

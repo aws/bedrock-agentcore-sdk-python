@@ -4,6 +4,11 @@ This package contains the core runtime components for Bedrock AgentCore applicat
 - BedrockAgentCoreApp: Main application class
 - RequestContext: HTTP request context
 - BedrockAgentCoreContext: Agent identity context
+
+On AgentCore Runtime, importing this package makes AWS SDK credential chains use
+execution role credentials decorated with the agent's workload identity. Import
+``bedrock_agentcore`` before creating boto3 clients: clients created before the
+import keep the execution role credentials.
 """
 
 from bedrock_agentcore._utils.config import WaitConfig
@@ -12,7 +17,7 @@ from .agent_core_runtime_client import AgentCoreRuntimeClient
 from .app import BedrockAgentCoreApp
 from .context import BedrockAgentCoreContext, RequestContext
 from .local_endpoint import LocalEndpoint
-from .models import PingStatus
+from .models import HookConfig, PingStatus, WarmupType
 from .session_endpoint import (
     InvalidSessionEndpointError,
     SessionEndpointClient,
@@ -30,6 +35,12 @@ from .shell import (
     ShellSession,
 )
 from .streaming import iter_events
+from .workload_identity_credentials import _install_workload_identity_credentials
+
+# Inert until a request carries a workload identity context; does nothing outside AgentCore Runtime.
+# Must run before boto3 clients are created: clients created earlier keep the execution role
+# credentials, and a warning lists them once the first workload identity context arrives.
+_install_workload_identity_credentials()
 
 __all__ = [
     "WaitConfig",
@@ -45,6 +56,8 @@ __all__ = [
     "ReconnectConfig",
     "RequestContext",
     "PingStatus",
+    "WarmupType",
+    "HookConfig",
     "SessionEndpointClient",
     "SessionEndpointResponse",
     "LocalEndpoint",

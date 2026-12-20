@@ -10,11 +10,12 @@ The PaymentsClient provides both direct boto3 method forwarding and access to co
 import logging
 import time
 import uuid
-from typing import Any, Dict, List, Optional, TypedDict, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+from typing_extensions import Required, TypedDict
 
 from bedrock_agentcore._utils.endpoints import CP_ENDPOINT_OVERRIDE
 from bedrock_agentcore._utils.user_agent import build_user_agent_suffix
@@ -24,9 +25,14 @@ from .constants import (
     CoinbaseCdpSecret,
     PaymentConnectorProvisionMode,
     PaymentConnectorStatus,
+    PaymentConnectorType,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _CredentialValidationError(ValueError):
+    """Locally constructed validation message containing field names only."""
 
 
 class CoinbaseCdpConfigurationInput(TypedDict, total=False):
@@ -89,8 +95,45 @@ class StripePrivyCredentials(TypedDict):
     authorization_id: str
 
 
+class SecretReference(TypedDict):
+    """Customer-owned Secrets Manager reference; both members are required."""
+
+    secret_id: str
+    json_key: str
+
+
+class StripeCredentials(TypedDict, total=False):
+    """Supply exactly one restricted key value or external reference."""
+
+    restricted_key: str
+    restricted_key_config: SecretReference
+    publishable_key: str
+
+
+class PayPalCredentials(TypedDict, total=False):
+    """PayPal client ID, SANDBOX/LIVE environment and one secret source."""
+
+    client_id: Required[str]
+    client_secret: str
+    client_secret_config: SecretReference
+    environment: Required[str]
+
+
+class AmazonPayCredentials(TypedDict, total=False):
+    """Amazon Pay merchant/store IDs, environment, NA/EU region and token source."""
+
+    merchant_id: Required[str]
+    store_id: Required[str]
+    authorization_token: str
+    authorization_token_config: SecretReference
+    environment: Required[str]
+    amazon_pay_region: Required[Literal["NA", "EU"]]
+
+
 # Union type for vendor-specific credentials
-CredentialProviderCredentials = Union[CoinbaseCdpCredentials, StripePrivyCredentials]
+CredentialProviderCredentials = Union[
+    CoinbaseCdpCredentials, StripePrivyCredentials, StripeCredentials, PayPalCredentials, AmazonPayCredentials
+]
 
 
 class ConnectorCredentialProviderConfig(TypedDict, total=False):
@@ -108,12 +151,13 @@ class ConnectorCredentialProviderConfig(TypedDict, total=False):
 
 
 class PaymentConnectorConfig(TypedDict, total=False):
-    """Configuration for payment connector with credential provider.
+    """Configuration for a payment connector and any required credential provider.
 
     Attributes:
         name: Unique name for the payment connector
         description: Optional description for the payment connector
-        payment_credential_provider_config: Credential provider configuration containing:
+        aws_billing: Select credential-free AWS Billing; accepts only name and description alongside this flag.
+        payment_credential_provider_config: Non-billing credential provider configuration containing:
             - name: Unique name for the credential provider
             - credential_provider_vendor: Vendor type (CoinbaseCDP or StripePrivy)
             - credentials: Vendor-specific credentials (CoinbaseCdpCredentials or StripePrivyCredentials)
@@ -122,6 +166,7 @@ class PaymentConnectorConfig(TypedDict, total=False):
     name: str
     description: str
     payment_credential_provider_config: ConnectorCredentialProviderConfig
+    aws_billing: bool
 
 
 class PaymentClient:
@@ -129,6 +174,14 @@ class PaymentClient:
 
     Provides direct boto3 method forwarding for control plane operations.
     """
+
+    _CONNECTOR_PROVIDER_KEYS = {
+        "CoinbaseCDP": "coinbaseCDP",
+        "StripePrivy": "stripePrivy",
+        "Stripe": "stripe",
+        "PayPal": "payPal",
+        "AmazonPay": "amazonPay",
+    }
 
     # Allowed control plane methods (forwarded to bedrock-agentcore-control client)
     _ALLOWED_PAYMENTS_CP_METHODS = {
@@ -161,7 +214,8 @@ class PaymentClient:
     def _safe_error_message(e: Exception) -> str:
         """Extract a safe error message that won't leak credentials.
 
-        For ClientError, returns the error code and sanitized message.
+        For ClientError, returns only the error code and request ID.
+        Locally constructed credential errors retain field-name diagnostics.
         For other exceptions, returns only the exception type to avoid
         leaking credential data that may appear in str(e).
 
@@ -173,9 +227,9 @@ class PaymentClient:
         """
         if isinstance(e, ClientError):
             error_code = e.response.get("Error", {}).get("Code", "Unknown")
-            error_message = e.response.get("Error", {}).get("Message", "Unknown error")
-            return f"{error_code}: {error_message}"
-        if isinstance(e, ValueError):
+            request_id = e.response.get("ResponseMetadata", {}).get("RequestId", "unavailable")
+            return f"{error_code}; request ID: {request_id}"
+        if isinstance(e, _CredentialValidationError):
             return f"ValueError: {str(e)}"
         return f"{type(e).__name__}: (details redacted for security)"
 
@@ -218,7 +272,13 @@ class PaymentClient:
         """
         vendor = payment_credential_provider_config.get("credential_provider_vendor")
         if not vendor:
-            raise ValueError("credential_provider_vendor is required")
+            raise _CredentialValidationError("credential_provider_vendor is required")
+
+        if vendor not in PaymentClient._CONNECTOR_PROVIDER_KEYS:
+            raise _CredentialValidationError(
+                "Unsupported credential_provider_vendor. Supported vendors are: "
+                + ", ".join(PaymentClient._CONNECTOR_PROVIDER_KEYS)
+            )
 
         credentials: CredentialProviderCredentials = payment_credential_provider_config.get("credentials", {})  # type: ignore
 
@@ -226,7 +286,9 @@ class PaymentClient:
             required_fields = ["api_key_id", "api_key_secret", "wallet_secret"]
             missing = [f for f in required_fields if not credentials.get(f)]
             if missing:
-                raise ValueError(f"Missing required CoinbaseCDP credential fields: {', '.join(missing)}")
+                raise _CredentialValidationError(
+                    f"Missing required CoinbaseCDP credential fields: {', '.join(missing)}"
+                )
             return {
                 "coinbaseCdpConfiguration": {
                     "apiKeyId": credentials["api_key_id"],
@@ -238,7 +300,9 @@ class PaymentClient:
             required_fields = ["app_id", "app_secret", "authorization_private_key", "authorization_id"]
             missing = [f for f in required_fields if not credentials.get(f)]
             if missing:
-                raise ValueError(f"Missing required StripePrivy credential fields: {', '.join(missing)}")
+                raise _CredentialValidationError(
+                    f"Missing required StripePrivy credential fields: {', '.join(missing)}"
+                )
             return {
                 "stripePrivyConfiguration": {
                     "appId": credentials["app_id"],
@@ -247,10 +311,78 @@ class PaymentClient:
                     "authorizationId": credentials["authorization_id"],
                 }
             }
+        return PaymentClient._build_merchant_provider_config(vendor, credentials)
+
+    @staticmethod
+    def _build_merchant_provider_config(vendor: str, credentials: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate provider inputs before side effects without echoing secret values."""
+        schemas = {
+            "Stripe": ("stripeConfiguration", "restricted_key", "restrictedKey", {}),
+            "PayPal": (
+                "payPalConfiguration",
+                "client_secret",
+                "clientSecret",
+                {"client_id": "clientId", "environment": "environment"},
+            ),
+            "AmazonPay": (
+                "amazonPayConfiguration",
+                "authorization_token",
+                "authorizationToken",
+                {
+                    "merchant_id": "merchantId",
+                    "store_id": "storeId",
+                    "environment": "environment",
+                    "amazon_pay_region": "amazonPayRegion",
+                },
+            ),
+        }
+        config_name, secret_name, wire_secret, fields = schemas[vendor]
+        allowed = {secret_name, secret_name + "_config", *fields}
+        if vendor == "Stripe":
+            allowed.add("publishable_key")
+        if not isinstance(credentials, dict) or set(credentials) - allowed:
+            raise _CredentialValidationError(f"Unexpected {vendor} credential fields")
+        config = {}
+        for field, wire_name in fields.items():
+            value = credentials.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise _CredentialValidationError(f"{vendor} requires a nonempty {field}")
+            config[wire_name] = value
+        if "environment" in fields and config["environment"] not in ("SANDBOX", "LIVE"):
+            raise _CredentialValidationError(f"{vendor} environment must be SANDBOX or LIVE")
+        if vendor == "AmazonPay" and config["amazonPayRegion"] not in ("NA", "EU"):
+            raise _CredentialValidationError("AmazonPay amazon_pay_region must be NA or EU")
+        value_present = secret_name in credentials
+        reference_present = secret_name + "_config" in credentials
+        if value_present == reference_present:
+            raise _CredentialValidationError(f"Supply exactly one of {secret_name} or {secret_name}_config")
+        if value_present:
+            value = credentials[secret_name]
+            if not isinstance(value, str) or not value.strip():
+                raise _CredentialValidationError(f"{secret_name} must be a nonempty string")
+            # Omitted source means MANAGED and works without the external-secrets account gate.
+            config[wire_secret] = value
         else:
-            raise ValueError(
-                f"Unsupported credential_provider_vendor: '{vendor}'. Supported vendors are: CoinbaseCDP, StripePrivy"
-            )
+            reference = credentials[secret_name + "_config"]
+            if (
+                not isinstance(reference, dict)
+                or set(reference) != {"secret_id", "json_key"}
+                or any(
+                    not isinstance(reference.get(k), str) or not reference[k].strip() for k in ("secret_id", "json_key")
+                )
+            ):
+                raise _CredentialValidationError(f"{secret_name}_config requires nonempty secret_id and json_key")
+            config[wire_secret + "Config"] = {
+                "secretId": reference["secret_id"],
+                "jsonKey": reference["json_key"],
+            }
+            config[wire_secret + "Source"] = "EXTERNAL"
+        if vendor == "Stripe" and "publishable_key" in credentials:
+            publishable_key = credentials["publishable_key"]
+            if not isinstance(publishable_key, str) or not publishable_key.strip():
+                raise _CredentialValidationError("publishable_key must be a nonempty string")
+            config["publishableKey"] = publishable_key
+        return {config_name: config}
 
     @staticmethod
     def _build_rotation_config_input(
@@ -492,7 +624,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to create payment manager: %s", e)
+            logger.error("Failed to create payment manager: %s", self._safe_error_message(e))
             raise
 
     def get_payment_manager(self, payment_manager_id: str) -> Dict[str, Any]:
@@ -522,7 +654,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to get payment manager: %s", e)
+            logger.error("Failed to get payment manager: %s", self._safe_error_message(e))
             raise
 
     def list_payment_managers(self, max_results: int = 100, next_token: Optional[str] = None) -> Dict[str, Any]:
@@ -569,7 +701,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to list payment managers: %s", e)
+            logger.error("Failed to list payment managers: %s", self._safe_error_message(e))
             raise
 
     def update_payment_manager(
@@ -653,7 +785,7 @@ class PaymentClient:
             return result
 
         except ClientError as e:
-            logger.error("Failed to update payment manager: %s", e)
+            logger.error("Failed to update payment manager: %s", self._safe_error_message(e))
             raise
 
     def delete_payment_manager(
@@ -685,15 +817,15 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to delete payment manager: %s", e)
+            logger.error("Failed to delete payment manager: %s", self._safe_error_message(e))
             raise
 
     def create_payment_connector(
         self,
         payment_manager_id: str,
         name: str,
-        connector_type: str,
-        credential_provider_configurations: List[Dict[str, Any]],
+        connector_type: Union[str, PaymentConnectorType],
+        credential_provider_configurations: Optional[List[Dict[str, Any]]] = None,
         description: Optional[str] = None,
         client_token: Optional[str] = None,
         wait_for_ready: bool = False,
@@ -708,6 +840,8 @@ class PaymentClient:
             name: Name of the connector
             connector_type: Connector type (e.g., CoinbaseCDP)
             credential_provider_configurations: List of credential provider configurations.
+                May be omitted only for AwsBilling, which uses no credential provider.
+                An explicit empty list is sent for compatibility with existing generated clients.
                 Each config should be a dict with provider name as key and credential config as value.
                 Example: [{"coinbaseCDP": {"credentialProviderArn": "arn:..."}}].
                 For QUICK_CREATE provision mode this must be an empty list ``[]`` — the service
@@ -730,11 +864,21 @@ class PaymentClient:
         Raises:
             ClientError: If creation fails
             TimeoutError: If wait_for_ready is True and max_wait is exceeded
-            ValueError: If wait_for_ready is used with QUICK_CREATE
+            ValueError: If billing is combined with credentials or QUICK_CREATE, credentials
+                are omitted for another connector type, or wait_for_ready is used with QUICK_CREATE
         """
+        connector_type = connector_type.value if isinstance(connector_type, PaymentConnectorType) else connector_type
         normalized_provision_mode = (
             provision_mode.value if isinstance(provision_mode, PaymentConnectorProvisionMode) else provision_mode
         )
+        if connector_type == PaymentConnectorType.AWS_BILLING.value:
+            if credential_provider_configurations not in (None, []):
+                raise ValueError("AwsBilling connectors cannot use credential providers")
+            if normalized_provision_mode not in (None, "", PaymentConnectorProvisionMode.MANUAL.value):
+                raise ValueError("AwsBilling connectors support only MANUAL provisioning")
+            credential_provider_configurations = []
+        elif credential_provider_configurations is None:
+            raise ValueError("credential_provider_configurations is required for non-billing connectors")
         if normalized_provision_mode == PaymentConnectorProvisionMode.QUICK_CREATE.value and wait_for_ready:
             raise ValueError(
                 "wait_for_ready cannot be used with QUICK_CREATE; complete authorization first, "
@@ -801,7 +945,7 @@ class PaymentClient:
             return result
 
         except ClientError as e:
-            logger.error("Failed to create payment connector: %s", e)
+            logger.error("Failed to create payment connector: %s", self._safe_error_message(e))
             raise
 
     def get_payment_connector(self, payment_manager_id: str, payment_connector_id: str) -> Dict[str, Any]:
@@ -846,7 +990,7 @@ class PaymentClient:
             return result
 
         except ClientError as e:
-            logger.error("Failed to get payment connector: %s", e)
+            logger.error("Failed to get payment connector: %s", self._safe_error_message(e))
             raise
 
     def list_payment_connectors(
@@ -903,7 +1047,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to list payment connectors: %s", e)
+            logger.error("Failed to list payment connectors: %s", self._safe_error_message(e))
             raise
 
     def delete_payment_connector(
@@ -938,7 +1082,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to delete payment connector: %s", e)
+            logger.error("Failed to delete payment connector: %s", self._safe_error_message(e))
             raise
 
     def update_payment_connector(
@@ -1028,7 +1172,7 @@ class PaymentClient:
             return result
 
         except ClientError as e:
-            logger.error("Failed to update payment connector: %s", e)
+            logger.error("Failed to update payment connector: %s", self._safe_error_message(e))
             raise
 
     def rotate_payment_connector_credentials(
@@ -1096,7 +1240,7 @@ class PaymentClient:
             }
 
         except ClientError as e:
-            logger.error("Failed to rotate payment connector credentials: %s", e)
+            logger.error("Failed to rotate payment connector credentials: %s", self._safe_error_message(e))
             raise
 
     def create_payment_manager_with_connector(
@@ -1110,15 +1254,22 @@ class PaymentClient:
         max_wait: int = 300,
         poll_interval: int = 10,
     ) -> Dict[str, Any]:
-        """Create a payment manager with connector and credential provider in one operation.
+        """Create a payment manager with a connector and any required credential provider.
 
-        This method orchestrates the creation of three interdependent resources:
+        For non-billing providers this method creates three interdependent resources:
         1. Payment Credential Provider (via IdentityClient) - stores vendor credentials
         2. Payment Manager (via PaymentClient) - manages payment operations
         3. Payment Connector (via PaymentClient) - connects to payment provider
 
+        AWS Billing creates only the manager and connector; it uses no credential provider.
+        Its service-linked role must already be provisioned separately.
+
         Client tokens are generated internally for each resource creation call to ensure idempotency.
-        If any step fails, the method automatically rolls back previously created resources.
+        If any step fails, the method automatically rolls back only resources created
+        by this invocation, including resources whose readiness polling fails.
+        A name conflict fails without updating or deleting the preexisting resource.
+        Customer-owned secret references are passed to Identity; this SDK never
+        reads or deletes the referenced Secrets Manager secrets.
 
         Args:
             payment_manager_name: Name of the payment manager
@@ -1128,7 +1279,9 @@ class PaymentClient:
             payment_connector_config: Configuration for payment connector including:
                 - name: Unique name for the payment connector
                 - description: Optional description for the payment connector
-                - payment_credential_provider_config: Credential provider configuration with:
+                - aws_billing: Set True for credential-free AWS Billing. Accepts only name,
+                  description and aws_billing; does not create a service-linked role.
+                - payment_credential_provider_config: Non-billing credential provider configuration with:
                     - name: Unique name for the credential provider
                     - credential_provider_vendor: Vendor type (e.g., CoinbaseCDP, StripePrivy)
                     - credentials: Vendor-specific credentials
@@ -1141,11 +1294,14 @@ class PaymentClient:
             Dictionary containing consolidated response with:
                 - paymentManager: Payment manager details (ARN, ID, status)
                 - paymentConnector: Payment connector details (ID, status)
-                - credentialProvider: Credential provider details (ARN, name)
+                - credentialProvider: Credential provider details (ARN, name), only for non-billing
 
         Raises:
             ValueError: If required parameters are missing or invalid
-            ClientError: If any API call fails (with automatic rollback)
+            ClientError: If any API call fails (with automatic rollback). The original
+                exception is retained as __cause__ for application diagnostics; it may
+                contain sensitive service details and must not be sent to model tools
+                or logged without application redaction.
 
         Example:
             ```python
@@ -1179,6 +1335,18 @@ class PaymentClient:
             provider_arn = response["credentialProvider"]["credentialProviderArn"]
             ```
         """
+        aws_billing = payment_connector_config.get("aws_billing", False)
+        if not isinstance(aws_billing, bool):
+            raise ValueError("aws_billing must be a boolean")
+        if aws_billing:
+            # Billing has no credentials, OAuth setup, or caller-supplied SLR.
+            # Reject unsupported fields before creating any resource.
+            if set(payment_connector_config) - {"name", "description", "aws_billing"}:
+                raise ValueError("AwsBilling connector configuration accepts only name, description and aws_billing")
+            connector_name = payment_connector_config.get("name")
+            if not isinstance(connector_name, str) or not connector_name.strip():
+                raise ValueError("AwsBilling connector name must be a nonempty string")
+
         mgr_client_token = str(uuid.uuid4())
         connector_client_token = str(uuid.uuid4())
 
@@ -1193,20 +1361,23 @@ class PaymentClient:
         }
 
         try:
-            # Step 1: Create Payment Credential Provider via IdentityClient
-            logger.info("Step 1: Creating payment credential provider: %s", payment_credential_provider_config["name"])
+            if not aws_billing:
+                # Step 1: Create Payment Credential Provider via IdentityClient
+                logger.info(
+                    "Step 1: Creating payment credential provider: %s", payment_credential_provider_config["name"]
+                )
 
-            # Build provider configuration based on vendor type
-            provider_config_input = self._build_provider_config_input(payment_credential_provider_config)
+                # Build provider configuration based on vendor type
+                provider_config_input = self._build_provider_config_input(payment_credential_provider_config)
 
-            credential_provider_response = self.identity_client.create_payment_credential_provider(
-                name=payment_credential_provider_config["name"],
-                credential_provider_vendor=payment_credential_provider_config["credential_provider_vendor"],
-                provider_configuration_input=provider_config_input,
-            )
-            created_resources["credential_provider_name"] = payment_credential_provider_config["name"]
-            credential_provider_arn = credential_provider_response.get("credentialProviderArn")
-            logger.info("Successfully created credential provider: %s", credential_provider_arn)
+                credential_provider_response = self.identity_client.create_payment_credential_provider(
+                    name=payment_credential_provider_config["name"],
+                    credential_provider_vendor=payment_credential_provider_config["credential_provider_vendor"],
+                    provider_configuration_input=provider_config_input,
+                )
+                created_resources["credential_provider_name"] = payment_credential_provider_config["name"]
+                credential_provider_arn = credential_provider_response.get("credentialProviderArn")
+                logger.info("Successfully created credential provider: %s", credential_provider_arn)
 
             # Step 2: Create Payment Manager
             logger.info("Step 2: Creating payment manager: %s", payment_manager_name)
@@ -1217,7 +1388,7 @@ class PaymentClient:
                 authorizer_type=authorizer_type,
                 description=payment_manager_description,
                 client_token=mgr_client_token,
-                wait_for_ready=wait_for_ready,
+                wait_for_ready=False,
                 max_wait=max_wait,
                 poll_interval=poll_interval,
             )
@@ -1226,31 +1397,40 @@ class PaymentClient:
             payment_manager_arn = manager_response.get("paymentManagerArn")
             created_resources["payment_manager_id"] = payment_manager_id
 
+            if wait_for_ready:
+                manager_response = self._wait_for_status(
+                    self.get_payment_manager,
+                    payment_manager_id,
+                    "READY",
+                    max_wait=max_wait,
+                    poll_interval=poll_interval,
+                )
+
             logger.info("Successfully created payment manager: %s", payment_manager_arn)
 
             # Step 3: Create Payment Connector
             logger.info("Step 3: Creating payment connector: %s", payment_connector_config["name"])
 
             # Build credential provider configurations in the expected format
-            vendor = payment_credential_provider_config["credential_provider_vendor"]
-            if vendor == "CoinbaseCDP":
-                credential_provider_configs = [{"coinbaseCDP": {"credentialProviderArn": credential_provider_arn}}]
-            elif vendor == "StripePrivy":
-                credential_provider_configs = [{"stripePrivy": {"credentialProviderArn": credential_provider_arn}}]
-            else:
-                raise ValueError(
-                    f"Unsupported credential_provider_vendor: '{vendor}'. "
-                    f"Supported vendors are: CoinbaseCDP, StripePrivy"
-                )
+            vendor = (
+                PaymentConnectorType.AWS_BILLING.value
+                if aws_billing
+                else payment_credential_provider_config["credential_provider_vendor"]
+            )
+            credential_provider_configs = (
+                []
+                if aws_billing
+                else [{self._CONNECTOR_PROVIDER_KEYS[vendor]: {"credentialProviderArn": credential_provider_arn}}]
+            )
 
             connector_response = self.create_payment_connector(
                 payment_manager_id=payment_manager_id,
                 name=payment_connector_config["name"],
-                connector_type=payment_credential_provider_config["credential_provider_vendor"],
+                connector_type=vendor,
                 credential_provider_configurations=credential_provider_configs,
                 description=payment_connector_config.get("description"),
                 client_token=connector_client_token,
-                wait_for_ready=wait_for_ready,
+                wait_for_ready=False,
                 max_wait=max_wait,
                 poll_interval=poll_interval,
             )
@@ -1258,11 +1438,20 @@ class PaymentClient:
             payment_connector_id = connector_response.get("paymentConnectorId")
             created_resources["payment_connector_id"] = payment_connector_id
 
+            if wait_for_ready:
+                connector_response = self._wait_for_status(
+                    lambda connector_id: self.get_payment_connector(payment_manager_id, connector_id),
+                    payment_connector_id,
+                    "READY",
+                    max_wait=max_wait,
+                    poll_interval=poll_interval,
+                )
+
             logger.info("Successfully created payment connector: %s", payment_connector_id)
 
             # Return consolidated response
             logger.info("Successfully completed payment manager with connector creation")
-            return {
+            result = {
                 "paymentManager": {
                     "paymentManagerArn": payment_manager_arn,
                     "paymentManagerId": payment_manager_id,
@@ -1275,15 +1464,17 @@ class PaymentClient:
                     "paymentManagerId": payment_manager_id,
                     "name": payment_connector_config["name"],
                     "description": payment_connector_config.get("description"),
-                    "providerType": payment_credential_provider_config["credential_provider_vendor"],
+                    "providerType": vendor,
                     "status": connector_response.get("status"),
                 },
-                "credentialProvider": {
+            }
+            if not aws_billing:
+                result["credentialProvider"] = {
                     "credentialProviderArn": credential_provider_arn,
                     "name": payment_credential_provider_config["name"],
                     "credentialProviderVendor": payment_credential_provider_config["credential_provider_vendor"],
-                },
-            }
+                }
+            return result
 
         except Exception as e:
             safe_error = self._safe_error_message(e)

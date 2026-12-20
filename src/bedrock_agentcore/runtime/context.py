@@ -31,6 +31,7 @@ class BedrockAgentCoreContext:
     """Unified context manager for Bedrock AgentCore."""
 
     _workload_access_token: ContextVar[Optional[str]] = ContextVar("workload_access_token")
+    _workload_identity_context: ContextVar[Optional[str]] = ContextVar("workload_identity_context", default=None)
     _oauth2_callback_url: ContextVar[Optional[str]] = ContextVar("oauth2_callback_url")
     _request_id: ContextVar[Optional[str]] = ContextVar("request_id")
     _session_id: ContextVar[Optional[str]] = ContextVar("session_id")
@@ -57,6 +58,20 @@ class BedrockAgentCoreContext:
             return cls._workload_access_token.get()
         except LookupError:
             return None
+
+    @classmethod
+    def _set_workload_identity_context(cls, encrypted_context: Optional[str]) -> None:
+        """Set the encrypted workload identity context of the current request.
+
+        Internal to the SDK: the value is opaque and only the SDK uses it, so it is
+        not exposed to agent code.
+        """
+        cls._workload_identity_context.set(encrypted_context)
+
+    @classmethod
+    def _get_workload_identity_context(cls) -> Optional[str]:
+        """Get the encrypted workload identity context of the current request, if any. Internal to the SDK."""
+        return cls._workload_identity_context.get()
 
     @classmethod
     def set_oauth2_callback_url(cls, workload_callback_url: str):

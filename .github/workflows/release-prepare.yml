@@ -105,7 +105,7 @@ jobs:
 
           git checkout -b $BRANCH_NAME
           git add -A
-          git commit -m "chore: bump version to $NEW_VERSION
+          git commit -m "chore(release): v$NEW_VERSION
 
           Co-authored-by: github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
 
@@ -143,7 +143,7 @@ jobs:
           gh pr create \
             --base main \
             --head "$BRANCH_NAME" \
-            --title "Release v$NEW_VERSION" \
+            --title "chore(release): v$NEW_VERSION" \
             --body "## 🚀 Release v$NEW_VERSION
 
           This PR was automatically created by the release workflow.

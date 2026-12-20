@@ -731,7 +731,8 @@ class TestCreatePaymentManagerWithConnector:
         # Verify exception details
         assert exc_info.value.response["Error"]["Code"] == "PaymentManagerCreationFailed"
         assert "Failed to create payment manager with connector" in exc_info.value.response["Error"]["Message"]
-        assert "Invalid role ARN" in exc_info.value.response["Error"]["Message"]
+        assert "ValidationException" in exc_info.value.response["Error"]["Message"]
+        assert exc_info.value.__cause__.response["Error"]["Message"] == "Invalid role ARN"
 
         # Verify rollback was called (only credential provider should be deleted)
         mock_cp_client.delete_payment_manager.assert_not_called()
@@ -963,7 +964,7 @@ class TestCreatePaymentManagerWithConnector:
 
         assert exc_info.value.response["Error"]["Code"] == "PaymentManagerCreationFailed"
         assert "Unsupported credential_provider_vendor" in exc_info.value.response["Error"]["Message"]
-        assert "GenericVendor" in exc_info.value.response["Error"]["Message"]
+        assert "GenericVendor" not in exc_info.value.response["Error"]["Message"]
 
     @patch("bedrock_agentcore.payments.client.IdentityClient")
     @patch("bedrock_agentcore.payments.client.boto3.client")
@@ -1057,13 +1058,13 @@ class TestSafeErrorMessage:
             "CreatePaymentManager",
         )
         result = PaymentClient._safe_error_message(error)
-        assert result == "ValidationException: Invalid input"
+        assert result == "ValidationException; request ID: unavailable"
 
     def test_value_error_message(self):
         """Test _safe_error_message with ValueError."""
         error = ValueError("Missing required field")
         result = PaymentClient._safe_error_message(error)
-        assert result == "ValueError: Missing required field"
+        assert result == "ValueError: (details redacted for security)"
 
     def test_generic_error_message_redacted(self):
         """Test _safe_error_message redacts details for generic exceptions."""

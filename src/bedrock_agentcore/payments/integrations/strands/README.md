@@ -692,3 +692,16 @@ return {
 
 - **Ethereum**: Base, Ethereum mainnet, Arbitrum, Optimism, Sepolia testnets
 - **Solana**: Mainnet, Devnet, Testnet (identified by CAIP-2 genesis hashes or simplified names)
+
+
+## Payment intent tools
+
+Use `create_payment_intent_tools(intent_tools)` from this framework package for
+request-bound Create/Get/Cancel/approval-delivery tools. Construct a fresh
+`PaymentIntentTools` after separately authenticating the application user and loading
+trusted payment details. Settlement operations use an appropriately authorized PaymentManager directly. These tools do not
+replace or modify the existing instrument/session 402 integration.
+
+See [invocation-bound payment intent tools](../../README.md#invocation-bound-payment-intent-tools)
+for the CLI JSON mapping, optional dependency installation, UI delivery, identity
+checks, legacy context copies, and runnable examples.
