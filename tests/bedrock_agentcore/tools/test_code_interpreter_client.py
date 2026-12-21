@@ -1821,6 +1821,36 @@ class TestCodeInterpreterRetryAndConfig:
 
         assert mock_send.call_count == 1
 
+    @pytest.mark.parametrize("retries", [{}, {"mode": "legacy"}, {"mode": "standard"}])
+    def test_max_attempts_from_environment_does_not_reenable_invoke_retries(self, monkeypatch, retries):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "3")
+        config = Config(retries=dict(retries))
+
+        # The second client reuses the same Config, which must not be changed by the first one.
+        for _ in range(2):
+            client = CodeInterpreter("us-west-2", session=self._make_real_session(), boto_client_config=config)
+            client.identifier = "aws.codeinterpreter.v1"
+            client.session_id = "test-session-id"
+
+            assert client.data_plane_client.meta.config.retries["total_max_attempts"] == 3
+            assert config.retries == retries
+
+            with (
+                patch.object(
+                    client.data_plane_client._endpoint.http_session,
+                    "send",
+                    side_effect=ReadTimeoutError(endpoint_url="https://example.com"),
+                ) as mock_send,
+                patch("botocore.endpoint.time.sleep"),
+            ):
+                with pytest.raises(ReadTimeoutError):
+                    client.invoke("executeCommand", {"command": "sleep 25"})
+
+            assert mock_send.call_count == 1
+
     @pytest.mark.parametrize(
         "status_code, error_code, retried",
         [(429, "ThrottlingException", True), (500, "InternalServerException", False)],

@@ -129,6 +129,7 @@ class CodeInterpreter:
         control_config = Config(user_agent_extra=user_agent_extra)
 
         # Data plane config (default read_timeout=300, overridable via boto_client_config)
+        retries: Dict[str, Any] = {}
         if boto_client_config is not None:
             existing_user_agent = getattr(boto_client_config, "user_agent_extra", None)
             combined_user_agent = (
@@ -137,6 +138,12 @@ class CodeInterpreter:
             data_config = (
                 Config(read_timeout=300).merge(boto_client_config).merge(Config(user_agent_extra=combined_user_agent))
             )
+            existing_retries = getattr(boto_client_config, "retries", None)
+            if existing_retries is not None:
+                # botocore writes AWS_MAX_ATTEMPTS into the retries dict it is given, so pass a copy
+                # to still know below what the caller set.
+                retries = existing_retries
+                data_config = data_config.merge(Config(retries=dict(retries)))
         else:
             data_config = Config(read_timeout=300, user_agent_extra=user_agent_extra)
 
@@ -155,7 +162,6 @@ class CodeInterpreter:
 
         # Prevent botocore from retrying non-idempotent InvokeCodeInterpreter calls
         # (e.g. executeCommand) on read timeouts unless the caller explicitly set the number of attempts.
-        retries = (boto_client_config.retries if boto_client_config is not None else None) or {}
         if "max_attempts" not in retries and "total_max_attempts" not in retries:
             self.data_plane_client.meta.events.register_first(
                 "needs-retry.bedrock-agentcore.InvokeCodeInterpreter",
