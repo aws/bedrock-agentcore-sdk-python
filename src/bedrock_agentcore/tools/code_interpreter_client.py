@@ -37,8 +37,15 @@ def _to_dict(obj):
     return obj
 
 
-def _disable_invoke_retry(**kwargs: Any) -> bool:
-    """Disable automatic botocore retries for InvokeCodeInterpreter."""
+def _disable_invoke_retry(response: Any = None, **kwargs: Any) -> Optional[bool]:
+    """Disable automatic botocore retries for InvokeCodeInterpreter, except when throttled.
+
+    A throttled request (HTTP 429) is rejected before the command runs, so it is safe to resend:
+    returning None leaves the decision to botocore's own retry handler. After a timeout or a
+    server error the command may already have run.
+    """
+    if response is not None and response[0].status_code == 429:
+        return None
     return False
 
 
@@ -99,11 +106,14 @@ class CodeInterpreter:
                 customer acquisition from different integrations.
             boto_client_config (Optional[Config]): Optional botocore client
                 configuration for the data-plane client (e.g., custom
-                ``read_timeout`` or ``retries``). When ``retries`` is not
-                explicitly configured, automatic retries are disabled for
-                ``invoke_code_interpreter`` to prevent re-executing
-                non-idempotent commands on read timeouts, while session
-                lifecycle operations keep default retries.
+                ``read_timeout`` or ``retries``). By default,
+                ``invoke_code_interpreter`` is only retried when throttled, to
+                prevent re-executing non-idempotent commands on read timeouts
+                or server errors, while session lifecycle operations keep
+                default retries. Setting ``max_attempts`` or
+                ``total_max_attempts`` in ``retries`` opts in to botocore
+                retries for ``invoke_code_interpreter`` too, so a command may
+                run more than once; setting only ``mode`` does not.
         """
         self.region = region
         self.logger = logging.getLogger(__name__)
@@ -144,8 +154,9 @@ class CodeInterpreter:
         self.data_plane_client = session.client("bedrock-agentcore", **dp_kwargs)
 
         # Prevent botocore from retrying non-idempotent InvokeCodeInterpreter calls
-        # (e.g. executeCommand) on read timeouts unless the caller explicitly configured retries.
-        if boto_client_config is None or not boto_client_config.retries:
+        # (e.g. executeCommand) on read timeouts unless the caller explicitly set the number of attempts.
+        retries = (boto_client_config.retries if boto_client_config is not None else None) or {}
+        if "max_attempts" not in retries and "total_max_attempts" not in retries:
             self.data_plane_client.meta.events.register_first(
                 "needs-retry.bedrock-agentcore.InvokeCodeInterpreter",
                 _disable_invoke_retry,

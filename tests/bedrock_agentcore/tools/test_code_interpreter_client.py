@@ -1795,6 +1795,54 @@ class TestCodeInterpreterRetryAndConfig:
 
         assert attempts == 2
 
+    @pytest.mark.parametrize("mode", ["legacy", "standard", "adaptive"])
+    def test_retry_mode_without_attempts_does_not_reenable_invoke_retries(self, mode):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        client = CodeInterpreter(
+            "us-west-2", session=self._make_real_session(), boto_client_config=Config(retries={"mode": mode})
+        )
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+
+        assert client.data_plane_client.meta.config.retries["mode"] == mode
+
+        with (
+            patch.object(
+                client.data_plane_client._endpoint.http_session,
+                "send",
+                side_effect=ReadTimeoutError(endpoint_url="https://example.com"),
+            ) as mock_send,
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.invoke("executeCommand", {"command": "sleep 25"})
+
+        assert mock_send.call_count == 1
+
+    @pytest.mark.parametrize(
+        "status_code, error_code, retried",
+        [(429, "ThrottlingException", True), (500, "InternalServerException", False)],
+    )
+    def test_invoke_only_retried_when_throttled(self, status_code, error_code, retried):
+        from botocore.exceptions import ClientError
+
+        client = CodeInterpreter("us-west-2", session=self._make_real_session())
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+        response = MagicMock(status_code=status_code, headers={"x-amzn-errortype": error_code}, content=b"{}")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", return_value=response) as mock_send,
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ClientError) as exc_info:
+                client.invoke("executeCommand", {"command": "echo hi"})
+
+        assert exc_info.value.response["Error"]["Code"] == error_code
+        assert (mock_send.call_count > 1) is retried
+
     @patch("bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter")
     def test_code_session_forwards_boto_client_config(self, mock_ci_cls):
         from botocore.config import Config
