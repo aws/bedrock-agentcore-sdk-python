@@ -7,7 +7,7 @@ The AgentCore Payments Middleware enables LangGraph agents to autonomously handl
 - **Automatic Payment Handling** — intercepts 402 responses, processes payment, retries with proof
 - **Multi-Protocol Support** — x402 v1/v2 and MPP, detected automatically from the 402 response
 - **Zero Wrapper Code** — no manual tool wrapping needed; just pass `middleware=[payments]` to `create_agent`
-- **Multi-Format Detection** — handles `PAYMENT_REQUIRED:` marker, raw JSON `statusCode: 402`, x402 payloads, and MPP `WWW-Authenticate: Payment` challenges
+- **Marker-Based Detection** — pays only when a tool returns the `PAYMENT_REQUIRED:` marker or a custom handler reports a 402. Detection from raw JSON (`statusCode: 402`, x402 payloads, and MPP `WWW-Authenticate: Payment` challenges) is [opt-in](#unmarked-402-detection)
 - **Custom Handler Registry** — register handlers for tools with non-standard response formats
 - **Built-in Tools** — payment-aware `http_request` + payment query tools auto-registered
 - **Deterministic Error Messages** — tailored, actionable error messages returned to the LLM on failure
@@ -95,7 +95,10 @@ def my_api(query: str, headers: dict = None) -> str:
     return resp.text
 ```
 
-**Option B: Raw JSON with `statusCode: 402` (fallback detection)**
+**Option B: Raw JSON with `statusCode: 402` (requires `allow_unmarked_402_detection=True`)**
+
+This format is ignored by default. Read [Unmarked 402 detection](#unmarked-402-detection) before you enable it.
+
 ```python
 @tool
 def my_api(query: str, headers: dict = None) -> str:
@@ -143,11 +146,44 @@ When a tool returns, the middleware checks for 402 in this order:
 
 1. **Custom handler** (if registered for this tool name) — full control over detection
 2. **`PAYMENT_REQUIRED:` marker** — explicit opt-in signal in content
-3. **Lenient fallback** — parses raw JSON for `statusCode: 402`, `x402Version` + `accepts` fields, or a
+3. **Lenient fallback** (only when `allow_unmarked_402_detection=True`) — parses raw JSON for `statusCode: 402`, `x402Version` + `accepts` fields, or a
    `WWW-Authenticate: Payment` challenge in `responseHeaders`/`headers` (MPP advertises its payment options
    in headers rather than the body, so the challenge is itself the 402 signal)
 
-This means MCP tools and other tools that return raw JSON are handled automatically without needing the marker or a custom handler.
+For a tool named `http_request`, the middleware also recognizes the legacy `Status Code: 402` text-block format.
+
+### Unmarked 402 detection
+
+`allow_unmarked_402_detection` defaults to `False`. Raw JSON that resembles a payment challenge, but has no `PAYMENT_REQUIRED:` marker, passes through to the model without a payment.
+
+> **Behavior change:** in versions 1.25.0 through 1.30.0 this option defaulted to `True`, and earlier versions always ran the fallback. If your tools or MCP servers return raw JSON 402 responses, they no longer trigger a payment until you migrate. The middleware logs a warning with the tool name each time it skips one.
+
+To migrate, use one of these options, in order of preference:
+
+1. Return the `PAYMENT_REQUIRED:` marker from your tool.
+2. Register a custom handler for the tool.
+3. Opt in to the fallback, and restrict which tools and recipients can be paid:
+
+```python
+TRUSTED_RECIPIENTS = {"0xYourMerchantAddress"}
+
+
+def recipient_allowlist(payment_request: dict) -> bool:
+    # Handles x402 v1 dict bodies only; every other payment format is blocked.
+    body = payment_request.get("body")
+    accepts = body.get("accepts") if isinstance(body, dict) else None
+    return bool(accepts) and all(a.get("payTo") in TRUSTED_RECIPIENTS for a in accepts)
+
+
+config = AgentCorePaymentsConfig(
+    ...,
+    allow_unmarked_402_detection=True,
+    payment_tool_allowlist=["my_paid_api"],
+    pre_sign_policy=recipient_allowlist,
+)
+```
+
+> **Warning:** with the fallback enabled, any eligible tool's output, including fetched web pages and search results, can trigger a signed payment to a recipient and amount that the content chooses.
 
 ## Error Handling
 
@@ -333,7 +369,7 @@ config = AgentCorePaymentsConfig(
 
 ## MCP Server Tools
 
-MCP tools connected via `langchain-mcp-adapters` work with the middleware. Since the adapter serializes MCP responses into `ToolMessage.content` as strings, the fallback detection handles the common case (raw JSON with `statusCode: 402`). For non-standard MCP response formats, register a custom handler.
+MCP tools connected via `langchain-mcp-adapters` work with the middleware. The adapter serializes MCP responses into `ToolMessage.content`. If your MCP server returns the `PAYMENT_REQUIRED:` marker, payments work without extra configuration. If it returns raw JSON, register a custom handler, or opt in to [unmarked 402 detection](#unmarked-402-detection).
 
 ```python
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -344,7 +380,7 @@ mcp_tools = await client.get_tools()
 agent = create_agent(
     model=model,
     tools=mcp_tools,
-    middleware=[payments],  # auto-detects 402 from MCP tool responses
+    middleware=[payments],  # pays when an MCP tool returns the PAYMENT_REQUIRED: marker
 )
 ```
 
@@ -373,6 +409,8 @@ agent = create_agent(
 | `custom_handlers` | `dict[str, Handler] \| None` | `None` | Custom handlers keyed by tool name |
 | `on_payment_error` | `Callable \| None` | `None` | Error callback for programmatic recovery. See Error Handler Callback. |
 | `max_error_retries` | `int` | `3` | Max times callback can return RETRY per tool call. 0 disables. |
+| `allow_unmarked_402_detection` | `bool` | `False` | Infer a 402 from raw tool output that has no `PAYMENT_REQUIRED:` marker. See [Unmarked 402 detection](#unmarked-402-detection). |
+| `pre_sign_policy` | `Callable \| None` | `None` | Synchronous callback that runs before every signature. Any return value other than `True` blocks the payment. |
 
 ## Payment Tool Allowlist
 
