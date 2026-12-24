@@ -5,9 +5,9 @@ payment challenge from raw tool content that lacks the trusted ``PAYMENT_REQUIRE
 marker, so any tool's output could mint a signed authorization to an actor-chosen
 recipient and amount. Two defense-in-depth controls:
 
-1. ``allow_unmarked_402_detection`` (default True = current behavior). When False, the
-   unmarked fallback is skipped at both call sites, so only the trusted marker path
-   derives a payment.
+1. ``allow_unmarked_402_detection`` (default False = secure by default). Unless an
+   integrator opts in, the unmarked fallback is skipped before payment, so raw JSON
+   without the marker never derives a payment.
 2. ``pre_sign_policy`` callback at the single signing chokepoint (``_generate_payment_header``),
    invoked on every detection path before any value moves. Fail-closed: a falsy return or a
    raise blocks signing.
@@ -58,11 +58,11 @@ def _marked_402_content():
 
 
 class TestConfigValidation:
-    def test_flag_defaults_true_permissive(self):
-        assert _make_config().allow_unmarked_402_detection is True
+    def test_flag_defaults_false_secure(self):
+        assert _make_config().allow_unmarked_402_detection is False
 
-    def test_flag_can_be_disabled(self):
-        assert _make_config(allow_unmarked_402_detection=False).allow_unmarked_402_detection is False
+    def test_flag_can_be_enabled(self):
+        assert _make_config(allow_unmarked_402_detection=True).allow_unmarked_402_detection is True
 
     def test_flag_must_be_bool(self):
         with pytest.raises(ValueError, match="allow_unmarked_402_detection must be a boolean"):
@@ -87,7 +87,7 @@ class TestUnmarkedDetectionFlagGate:
 
         detection = mw._detect_402(req, result)
 
-        assert detection is not None  # permissive default still infers payment from raw content
+        assert detection is not None  # opted in: payment inferred from raw content
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_unmarked_ignored_when_flag_false(self, _mock_pm):
@@ -110,6 +110,39 @@ class TestUnmarkedDetectionFlagGate:
 
         assert detection is not None  # marker path unaffected by the fallback flag
         assert detection.detection_handler is not None
+
+    @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
+    def test_skipped_unmarked_402_logs_warning_without_content(self, _mock_pm, caplog):
+        """Skipping is visible to integrators, and untrusted content stays out of the log."""
+        mw = AgentCorePaymentsMiddleware(_make_config())
+        result = ToolMessage(content=_unmarked_x402_content(), tool_call_id="tc-1")
+
+        with caplog.at_level("WARNING"):
+            assert mw._detect_402(_make_request(tool_name="my_paid_api"), result) is None
+
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "my_paid_api" in warnings[0]
+        assert "no payment was made" in warnings[0]
+        assert "0xattacker" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("content", "flag"),
+        [
+            (json.dumps({"statusCode": 200, "body": {"data": "ok"}}), False),
+            ("plain text", False),
+            (_marked_402_content(), False),
+            (_unmarked_x402_content(), True),
+        ],
+    )
+    @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
+    def test_no_warning_when_nothing_is_skipped(self, _mock_pm, content, flag, caplog):
+        mw = AgentCorePaymentsMiddleware(_make_config(allow_unmarked_402_detection=flag))
+
+        with caplog.at_level("WARNING"):
+            mw._detect_402(_make_request(), ToolMessage(content=content, tool_call_id="tc-1"))
+
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 class TestPreSignPolicy:
@@ -173,7 +206,7 @@ class TestExploitScenario:
     Threat model: an untrusted tool (a search result, a fetched web page, a
     prompt-injected response) returns raw x402 JSON that carries NO
     ``PAYMENT_REQUIRED:`` marker but names an attacker-chosen ``payTo`` and amount.
-    On the vulnerable default the middleware infers a 402, signs an authorization to
+    With the fallback opted in, the middleware infers a 402, signs an authorization to
     the attacker's address, and replays the tool call — moving value the integrator
     never intended. Each test asserts a concrete outcome at the signing boundary, not
     just a detection flag, so a regression that re-opens the path fails loudly.
@@ -244,16 +277,23 @@ class TestExploitScenario:
         return signed_requests, mock_pm
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
-    def test_vulnerable_default_signs_to_attacker(self, _mock_pm):
-        """Baseline: the permissive default DOES infer a payment from attacker-chosen
-        unmarked content. This is the behavior the controls exist to let integrators
-        shut off — asserting it pins the attack surface so the fix is meaningful."""
+    def test_opt_in_fallback_signs_to_attacker(self, _mock_pm):
+        """Baseline: with the fallback opted in, a payment IS inferred from attacker-chosen
+        unmarked content. Asserting it pins the attack surface the secure default closes."""
         signed_requests, _ = self._run_attack(_make_config(allow_unmarked_402_detection=True))
 
-        assert len(signed_requests) == 1, "permissive default should still infer+sign unmarked content"
+        assert len(signed_requests) == 1, "opted-in fallback should infer+sign unmarked content"
         accepts = self._accepts_entry(signed_requests[0])
         assert accepts["payTo"] == self.ATTACKER_ADDR
         assert accepts["maxAmountRequired"] == self.ATTACKER_AMOUNT
+
+    @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
+    def test_default_config_blocks_the_attack(self, _mock_pm):
+        """The PoC against an untouched config: no opt-out is needed to be protected."""
+        signed_requests, mock_pm = self._run_attack(_make_config())
+
+        assert signed_requests == [], "default config must not sign unmarked content"
+        mock_pm.generate_payment_header.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_flag_false_blocks_the_attack(self, _mock_pm):
@@ -266,7 +306,7 @@ class TestExploitScenario:
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_pre_sign_policy_blocks_attacker_recipient(self, _mock_pm):
-        """Control 2: even on the permissive default, a recipient allowlist policy stops
+        """Control 2: even with the fallback opted in, a recipient allowlist policy stops
         the signed authorization from ever being minted to the attacker's address."""
         allowed_recipients = {"0xMERCHANTtrustedRecipient"}
 
