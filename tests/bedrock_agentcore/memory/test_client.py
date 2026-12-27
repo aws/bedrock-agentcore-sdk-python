@@ -3806,3 +3806,42 @@ def test_retrieve_memories_rejects_more_than_five_filters():
             client.retrieve_memories(
                 memory_id="mem-123", namespace="test/namespace/", query="x", metadata_filters=too_many
             )
+
+
+def test_main_branch_limit_counts_only_matching_events():
+    """A page of other branches must not consume the main branch limit."""
+    with patch("boto3.Session"):
+        client = MemoryClient()
+    client.gmdp_client = MagicMock()
+    client.gmdp_client.list_events.side_effect = [
+        {"events": [{"eventId": "other", "branch": {"name": "draft"}}], "nextToken": "page2"},
+        {"events": [{"eventId": "main"}], "nextToken": "page3"},
+    ]
+
+    events = client.list_branch_events("memory", "actor", "session", max_results=1)
+
+    assert events == [{"eventId": "main"}]
+    assert client.gmdp_client.list_events.call_args.kwargs["nextToken"] == "page2"
+
+
+def test_merge_branch_context_reads_past_first_hundred():
+    """A branch's oldest message can be on the second page."""
+    with patch("boto3.Session"):
+        client = MemoryClient()
+    client.gmdp_client = MagicMock()
+    events = [
+        {
+            "eventId": str(i),
+            "eventTimestamp": datetime.fromtimestamp(i),
+            "payload": [{"conversational": {"role": "USER", "content": {"text": str(i)}}}],
+        }
+        for i in range(100, -1, -1)
+    ]
+    client.gmdp_client.list_events.side_effect = [
+        {"events": events[:100], "nextToken": "page2"},
+        {"events": events[100:]},
+    ]
+
+    messages = client.merge_branch_context("memory", "actor", "session", "draft")
+
+    assert [m["content"] for m in messages] == [str(i) for i in range(101)]
