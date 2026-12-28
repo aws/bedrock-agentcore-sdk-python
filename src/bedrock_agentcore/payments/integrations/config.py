@@ -115,13 +115,13 @@ class AgentCorePaymentsPluginConfig:
             recipient/amount allowlist regardless of the ``allow_unmarked_402_detection``
             default. None (default) applies no extra gate.
 
-            The request is a dict of the shape ``{"statusCode", "headers", "body"}``. Where
-            ``payTo`` and amount live depends on the protocol/version, so a robust policy must
-            handle all four: x402 v1 dict body -> ``body["accepts"][i]["payTo"]``; x402 v1
-            string body -> inside the JSON string in ``body``; x402 v2 -> base64 in
-            ``headers["Payment-Required"]``; MPP -> base64url in the ``WWW-Authenticate``
-            challenge. A policy that only reads ``body["accepts"]`` fail-closes every v2 and
-            MPP payment.
+            The policy runs after the SDK selects the one option it will sign, and sees
+            only that option: a ``{"statusCode", "headers", "body"}`` copy of the 402 with
+            every other payment location removed (a removed body is ``None``), plus
+            ``selectedPaymentOption`` with ``protocol``, ``payTo``, ``amount``, ``asset``,
+            ``network`` and ``scheme``. Check ``selectedPaymentOption``: a policy that reads
+            only ``body["accepts"]`` blocks every payment selected from a header, including
+            when the body lists the same option.
     """
 
     payment_manager_arn: str

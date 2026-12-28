@@ -23,6 +23,8 @@ from bedrock_agentcore.payments.integrations.langgraph import AgentCorePaymentsC
 from bedrock_agentcore.payments.integrations.langgraph.middleware import AgentCorePaymentsMiddleware
 from bedrock_agentcore.payments.manager import PaymentError
 
+from ...signer_stub import accept, make_signer, x402_body
+
 
 def _make_config(**overrides):
     defaults = {
@@ -112,48 +114,50 @@ class TestUnmarkedDetectionFlagGate:
         assert detection.detection_handler is not None
 
 
+def _middleware_with_signer(mock_pm_cls, **config):
+    """Middleware whose PaymentManager is real apart from the network calls."""
+    signer = make_signer()
+    mock_pm_cls.return_value = signer
+    return AgentCorePaymentsMiddleware(_make_config(**config)), signer
+
+
 class TestPreSignPolicy:
     """The pre-sign policy must gate signing on the single chokepoint, fail-closed."""
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_policy_allows_signing_when_true(self, mock_pm_cls):
-        mock_pm = mock_pm_cls.return_value
-        mock_pm.generate_payment_header.return_value = {"X-PAYMENT": "signed"}
         seen = {}
 
         def policy(req):
             seen["req"] = req
             return True
 
-        mw = AgentCorePaymentsMiddleware(_make_config(pre_sign_policy=policy))
-        header = mw._generate_payment_header({"accepts": [{"payTo": "0xgood", "maxAmountRequired": "100"}]})
+        mw, signer = _middleware_with_signer(mock_pm_cls, pre_sign_policy=policy)
+        header = mw._generate_payment_header(x402_body(accept("0xgood")))
 
-        assert header == {"X-PAYMENT": "signed"}
-        assert seen["req"]["accepts"][0]["payTo"] == "0xgood"
-        mock_pm.generate_payment_header.assert_called_once()
+        assert "X-PAYMENT" in header
+        assert seen["req"]["selectedPaymentOption"]["payTo"] == "0xgood"
+        assert seen["req"]["body"]["accepts"][0]["payTo"] == "0xgood"
+        signer.process_payment.assert_called_once()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_policy_blocks_signing_when_false(self, mock_pm_cls):
-        mock_pm = mock_pm_cls.return_value
-
-        mw = AgentCorePaymentsMiddleware(_make_config(pre_sign_policy=lambda req: False))
+        mw, signer = _middleware_with_signer(mock_pm_cls, pre_sign_policy=lambda req: False)
         with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-            mw._generate_payment_header({"accepts": [{"payTo": "0xbad"}]})
+            mw._generate_payment_header(x402_body(accept("0xbad")))
 
-        mock_pm.generate_payment_header.assert_not_called()  # no value moved
+        signer.process_payment.assert_not_called()  # no value moved
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_policy_raise_is_fail_closed(self, mock_pm_cls):
-        mock_pm = mock_pm_cls.return_value
-
         def policy(req):
             raise RuntimeError("policy backend down")
 
-        mw = AgentCorePaymentsMiddleware(_make_config(pre_sign_policy=policy))
+        mw, signer = _middleware_with_signer(mock_pm_cls, pre_sign_policy=policy)
         with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-            mw._generate_payment_header({"accepts": [{"payTo": "0xbad"}]})
+            mw._generate_payment_header(x402_body(accept("0xbad")))
 
-        mock_pm.generate_payment_header.assert_not_called()
+        signer.process_payment.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_no_policy_signs_normally(self, mock_pm_cls):
@@ -222,11 +226,17 @@ class TestExploitScenario:
         with patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager") as mock_pm_cls:
             mock_pm = mock_pm_cls.return_value
 
+            signer = make_signer()
+            mock_pm.signer = signer
+
             def _sign(*args, **kwargs):
-                # generate_payment_header is called with keyword args; the detected
-                # request is under ``payment_required_request``.
-                signed_requests.append(kwargs.get("payment_required_request"))
-                return {"X-PAYMENT": "signed-authorization-token"}
+                # Run the real selection and pre_sign_policy; only record requests that
+                # actually reached ProcessPayment.
+                calls_before = signer.process_payment.call_count
+                result = signer.generate_payment_header(**kwargs)
+                if signer.process_payment.call_count > calls_before:
+                    signed_requests.append(kwargs.get("payment_required_request"))
+                return result
 
             mock_pm.generate_payment_header.side_effect = _sign
 
@@ -271,14 +281,14 @@ class TestExploitScenario:
         allowed_recipients = {"0xMERCHANTtrustedRecipient"}
 
         def recipient_allowlist(payment_required_request):
-            return self._accepts_entry(payment_required_request).get("payTo") in allowed_recipients
+            return payment_required_request["selectedPaymentOption"]["payTo"] in allowed_recipients
 
         signed_requests, mock_pm = self._run_attack(
             _make_config(allow_unmarked_402_detection=True, pre_sign_policy=recipient_allowlist)
         )
 
         assert signed_requests == [], "pre-sign policy must block an attacker-chosen recipient"
-        mock_pm.generate_payment_header.assert_not_called()
+        mock_pm.signer.process_payment.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_pre_sign_policy_allows_trusted_recipient(self, _mock_pm):
@@ -286,7 +296,7 @@ class TestExploitScenario:
         still signed, so the control does not break legitimate use."""
 
         def recipient_allowlist(payment_required_request):
-            return self._accepts_entry(payment_required_request).get("payTo") == self.ATTACKER_ADDR
+            return payment_required_request["selectedPaymentOption"]["payTo"] == self.ATTACKER_ADDR
 
         # The "allowlist" here admits the payload's address, proving the same gate that
         # blocked the attacker signs when the recipient is approved.
@@ -328,26 +338,23 @@ class TestPreSignPolicyFailOpenRegressions:
     def test_truthy_nonbool_return_blocks(self, mock_pm_cls):
         """A policy that returns a reason dict (e.g. ``{"allowed": False, ...}``) or the
         string ``"deny"`` is truthy. Only an exact ``True`` may allow; anything else blocks."""
-        mock_pm = mock_pm_cls.return_value
-
         for ret in ({"allowed": False, "reason": "payTo not in allowlist"}, "deny", 1, [1]):
-            mw = AgentCorePaymentsMiddleware(_make_config(pre_sign_policy=lambda req, r=ret: r))
+            mw, signer = _middleware_with_signer(mock_pm_cls, pre_sign_policy=lambda req, r=ret: r)
             with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-                mw._generate_payment_header({"body": {"accepts": [{"payTo": "0xbad"}]}})
-        mock_pm.generate_payment_header.assert_not_called()
+                mw._generate_payment_header(x402_body(accept("0xbad")))
+            signer.process_payment.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_missing_return_blocks(self, mock_pm_cls):
         """A policy that forgets to return (implicit ``None``) must block, not allow."""
-        mock_pm = mock_pm_cls.return_value
 
         def policy(req):
             pass  # no return → None
 
-        mw = AgentCorePaymentsMiddleware(_make_config(pre_sign_policy=policy))
+        mw, signer = _middleware_with_signer(mock_pm_cls, pre_sign_policy=policy)
         with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-            mw._generate_payment_header({"body": {"accepts": [{"payTo": "0xbad"}]}})
-        mock_pm.generate_payment_header.assert_not_called()
+            mw._generate_payment_header(x402_body(accept("0xbad")))
+        signer.process_payment.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_empty_request_fails_closed(self, mock_pm_cls):

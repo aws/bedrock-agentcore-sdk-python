@@ -15,7 +15,6 @@ from langgraph.types import Command
 
 from bedrock_agentcore.payments._validation import (
     PreSignPolicyRejected,
-    apply_pre_sign_policy,
     is_async_callback,
 )
 from bedrock_agentcore.payments.integrations.error_messages import get_payment_error_message
@@ -399,15 +398,6 @@ class AgentCorePaymentsMiddleware(AgentMiddleware):
         if not payment_required_request:
             raise PaymentError("Cannot sign a payment from an unresolved payment-required request.")
 
-        # Defense-in-depth pre-sign gate. Runs on every signing path (marked, unmarked, and
-        # error-retry) before any value moves. Lets integrators enforce a payTo/amount
-        # allowlist regardless of the detection default. Fail-closed: the policy must return
-        # True exactly, or signing is blocked (a raise or any non-True value blocks).
-        try:
-            apply_pre_sign_policy(self.config.pre_sign_policy, payment_required_request)
-        except PreSignPolicyRejected as exc:
-            raise PaymentError(f"pre_sign_policy blocked the payment before signing ({exc}).") from exc
-
         if self.config.payment_instrument_id is None:
             raise PaymentInstrumentConfigurationRequired("payment_instrument_id is required for payments.")
         if self.config.payment_session_id is None:
@@ -416,17 +406,22 @@ class AgentCorePaymentsMiddleware(AgentMiddleware):
             else:
                 raise PaymentSessionConfigurationRequired("payment_session_id is required for payments.")
 
-        return self.payment_manager.generate_payment_header(
-            user_id=self.config.user_id,
-            payment_instrument_id=self.config.payment_instrument_id,
-            payment_session_id=self.config.payment_session_id,
-            payment_required_request=payment_required_request,
-            network_preferences=self.config.network_preferences_config,
-            client_token=str(uuid.uuid4()),
-            payment_connector_id=self.config.payment_connector_id,
-            buyer_pays_gas_fees=self.config.buyer_pays_gas_fees,
-            permit2_allowance_limit=self.config.permit2_allowance_limit,
-        )
+        # pre_sign_policy runs inside generate_payment_header, on the selected option.
+        try:
+            return self.payment_manager.generate_payment_header(
+                user_id=self.config.user_id,
+                payment_instrument_id=self.config.payment_instrument_id,
+                payment_session_id=self.config.payment_session_id,
+                payment_required_request=payment_required_request,
+                network_preferences=self.config.network_preferences_config,
+                client_token=str(uuid.uuid4()),
+                payment_connector_id=self.config.payment_connector_id,
+                buyer_pays_gas_fees=self.config.buyer_pays_gas_fees,
+                permit2_allowance_limit=self.config.permit2_allowance_limit,
+                pre_sign_policy=self.config.pre_sign_policy,
+            )
+        except PreSignPolicyRejected as exc:
+            raise PaymentError(f"pre_sign_policy blocked the payment before signing ({exc}).") from exc
 
     def _create_auto_session(self) -> None:
         """Lazily create a payment session on first 402 when auto_session=True."""
