@@ -24,6 +24,7 @@ Optional:
 
 import json
 import os
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
@@ -265,11 +266,13 @@ class TestPaymentQueryTools:
 
 
 class TestFallbackDetectionFunctional:
-    """Functional test: tool returns raw JSON (no PAYMENT_REQUIRED: marker) and fallback detects 402."""
+    """Functional test: tool returns raw JSON (no PAYMENT_REQUIRED: marker) and opt-in fallback detects 402."""
 
-    def test_raw_json_tool_full_flow(self, middleware, testnet_url):
-        """A tool returning raw JSON without the marker still gets payment processing via fallback."""
+    def test_raw_json_tool_full_flow(self, config, testnet_url):
+        """A tool returning raw JSON without the marker gets payment processing when opted in."""
         import httpx
+
+        middleware = AgentCorePaymentsMiddleware(replace(config, allow_unmarked_402_detection=True))
 
         tool_args = {"url": testnet_url, "headers": {}}
 

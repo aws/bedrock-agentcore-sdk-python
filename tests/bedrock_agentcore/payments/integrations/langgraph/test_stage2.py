@@ -270,12 +270,12 @@ class TestGuardConditions:
 
 
 class TestFallbackDetection:
-    """Test lenient fallback that detects 402 from raw JSON."""
+    """Test opt-in lenient fallback that detects 402 from raw JSON."""
 
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_raw_status_code_402_detected(self, mock_pm):
         """Raw JSON with statusCode:402 triggers payment processing."""
-        mw = AgentCorePaymentsMiddleware(_make_config())
+        mw = AgentCorePaymentsMiddleware(_make_config(allow_unmarked_402_detection=True))
         content = json.dumps({"statusCode": 402, "headers": {"h": "v"}, "body": {"x402Version": 1}})
         tool_msg = ToolMessage(content=content, tool_call_id="tc-1")
 
@@ -289,7 +289,7 @@ class TestFallbackDetection:
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_x402_payload_detected(self, mock_pm):
         """Raw JSON with x402Version + accepts triggers payment processing."""
-        mw = AgentCorePaymentsMiddleware(_make_config())
+        mw = AgentCorePaymentsMiddleware(_make_config(allow_unmarked_402_detection=True))
         content = json.dumps({"x402Version": 1, "accepts": [{"network": "base-sepolia"}]})
         tool_msg = ToolMessage(content=content, tool_call_id="tc-1")
 
@@ -302,7 +302,7 @@ class TestFallbackDetection:
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_non_402_raw_json_passes_through(self, mock_pm):
         """Raw JSON with statusCode:200 is not detected as 402."""
-        mw = AgentCorePaymentsMiddleware(_make_config())
+        mw = AgentCorePaymentsMiddleware(_make_config(allow_unmarked_402_detection=True))
         content = json.dumps({"statusCode": 200, "body": {"data": "ok"}})
         tool_msg = ToolMessage(content=content, tool_call_id="tc-1")
 
@@ -315,7 +315,7 @@ class TestFallbackDetection:
     @patch("bedrock_agentcore.payments.integrations.langgraph.middleware.PaymentManager")
     def test_plain_text_not_detected(self, mock_pm):
         """Non-JSON text is not detected as 402."""
-        mw = AgentCorePaymentsMiddleware(_make_config())
+        mw = AgentCorePaymentsMiddleware(_make_config(allow_unmarked_402_detection=True))
         tool_msg = ToolMessage(content="Hello world", tool_call_id="tc-1")
 
         request = _make_request()

@@ -258,6 +258,18 @@ class AgentCorePaymentsMiddleware(AgentMiddleware):
                 detection_handler = name_handler
 
         if status_code != 402:
+            if (
+                not has_custom_handler
+                and not self.config.allow_unmarked_402_detection
+                and self._fallback_detect_402(result.content) is not None
+            ):
+                # Log the tool name only: the content is untrusted.
+                logger.warning(
+                    "Tool '%s' returned what looks like a 402 without the PAYMENT_REQUIRED: marker; "
+                    "no payment was made. Unmarked 402 responses are not paid by default. "
+                    "See 'Unmarked 402 detection' in the LangGraph payments README.",
+                    tool_name,
+                )
             return None
 
         logger.info("Detected 402 Payment Required from tool: %s", tool_name)

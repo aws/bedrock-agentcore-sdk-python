@@ -99,11 +99,12 @@ class AgentCorePaymentsPluginConfig:
             the protocol default in place and the field unsent. Ignored for x402.
         allow_unmarked_402_detection: Whether to infer an x402 payment challenge from raw
             tool output that does NOT carry the trusted ``PAYMENT_REQUIRED:`` marker
-            (LangGraph only). Default True (current behavior). When False, a payment is
-            derived only from the integration's own payment-bearing tools via the marker,
-            so arbitrary tool content can never mint a signed authorization to an
-            actor-chosen recipient. CWE-863: set False to harden, or keep
-            True and enforce ``pre_sign_policy``.
+            (LangGraph only). Default False (secure by default): raw JSON in tool output
+            that resembles a payment challenge is not treated as one. Tools signal a
+            payment with the marker or a ``custom_handlers`` entry. When True, any
+            eligible tool's output can trigger a signed payment to a recipient and amount
+            named in that output (CWE-863), so set it only for trusted tools, together
+            with ``payment_tool_allowlist`` and ``pre_sign_policy``.
         pre_sign_policy: Optional synchronous callback invoked at the signing chokepoint of
             BOTH integrations (Strands plugin and LangGraph middleware), on every detection
             path (marked, unmarked, and error-retry), before any payment is signed. Receives
@@ -113,7 +114,7 @@ class AgentCorePaymentsPluginConfig:
             synchronous: an async policy is rejected at construction, because it could not be
             awaited here and an unawaited coroutine is truthy (fail-open). Use it to enforce a
             recipient/amount allowlist regardless of the ``allow_unmarked_402_detection``
-            default. None (default) applies no extra gate.
+            setting. None (default) applies no extra gate.
 
             The request is a dict of the shape ``{"statusCode", "headers", "body"}``. Where
             ``payTo`` and amount live depends on the protocol/version, so a robust policy must
@@ -147,7 +148,7 @@ class AgentCorePaymentsPluginConfig:
     max_error_retries: int = 3
     buyer_pays_gas_fees: Optional[bool] = None
     permit2_allowance_limit: Optional[str] = None
-    allow_unmarked_402_detection: bool = True
+    allow_unmarked_402_detection: bool = False
     pre_sign_policy: Optional[Callable[[Any], bool]] = None
 
     def __post_init__(self) -> None:
