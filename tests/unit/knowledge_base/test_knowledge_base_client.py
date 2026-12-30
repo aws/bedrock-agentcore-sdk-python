@@ -402,6 +402,24 @@ class TestIngestDocumentsAndWait:
             ],
         }
 
+    @patch("bedrock_agentcore.knowledge_base.client.time.sleep")
+    def test_waits_for_all_accepted_documents_after_partial_polls(self, _sleep):
+        client = self._make_client()
+        identifiers = [{"custom": {"id": name}} for name in ("doc-1", "doc-2")]
+        client.cp_client.ingest_knowledge_base_documents.return_value = {
+            "documentDetails": [{"identifier": identifier, "status": "STARTING"} for identifier in identifiers]
+        }
+        indexed = [{"identifier": identifier, "status": "INDEXED"} for identifier in identifiers]
+        client.cp_client.get_knowledge_base_documents.side_effect = [
+            {"documentDetails": []},
+            {"documentDetails": indexed[:1]},
+            {"documentDetails": indexed},
+        ]
+
+        result = client.ingest_knowledge_base_documents_and_wait(**self._base_kwargs())
+
+        assert result["documentDetails"] == indexed
+
     def test_all_indexed_immediately(self):
         client = self._make_client()
         client.cp_client.ingest_knowledge_base_documents.return_value = {

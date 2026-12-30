@@ -276,7 +276,9 @@ class KnowledgeBaseClient:
             )
 
             doc_details = poll_response.get("documentDetails", [])
-            all_terminal = all(d.get("status") in _DOC_TERMINAL_STATUSES for d in doc_details)
+            # A partial response can contain only terminal documents while others are still missing.
+            terminal_ids = [d.get("identifier") for d in doc_details if d.get("status") in _DOC_TERMINAL_STATUSES]
+            all_terminal = all(identifier in terminal_ids for identifier in doc_identifiers)
 
             if all_terminal:
                 poll_response["documentDetails"] = doc_details + ignored_docs
