@@ -11,7 +11,7 @@ from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent
 from strands.plugins import Plugin, hook
 from strands.tools import tool
 
-from bedrock_agentcore.payments._validation import PreSignPolicyRejected, apply_pre_sign_policy
+from bedrock_agentcore.payments._validation import PreSignPolicyRejected
 from bedrock_agentcore.payments.manager import (
     PaymentError,
     PaymentInstrumentConfigurationRequired,
@@ -487,27 +487,25 @@ class AgentCorePaymentsPlugin(Plugin):
                 "Tip: use 'agentcore invoke --payment-session-id <id>' or '--auto-session' from the CLI."
             )
 
-        # Defense-in-depth pre-sign gate, identical semantics to the LangGraph middleware:
-        # fail-closed, the policy must return True exactly, async policies are rejected at
-        # construction. Enforced here so a recipient/amount allowlist set on the shared config
-        # is honored on the Strands signing path too (not silently ignored).
+        if self.config.pre_sign_policy is not None and not payment_required_request:
+            raise PaymentError("Cannot sign a payment from an unresolved payment-required request.")
+
+        # pre_sign_policy runs inside generate_payment_header, on the selected option.
         try:
-            apply_pre_sign_policy(self.config.pre_sign_policy, payment_required_request)
+            payment_header_dict = self.payment_manager.generate_payment_header(
+                user_id=self.config.user_id,
+                payment_instrument_id=self.config.payment_instrument_id,
+                payment_session_id=self.config.payment_session_id,
+                payment_required_request=payment_required_request,
+                network_preferences=self.config.network_preferences_config,
+                client_token=str(uuid.uuid4()),
+                payment_connector_id=self.config.payment_connector_id,
+                buyer_pays_gas_fees=self.config.buyer_pays_gas_fees,
+                permit2_allowance_limit=self.config.permit2_allowance_limit,
+                pre_sign_policy=self.config.pre_sign_policy,
+            )
         except PreSignPolicyRejected as exc:
             raise PaymentError(f"pre_sign_policy blocked the payment before signing ({exc}).") from exc
-
-        # Generate payment header using PaymentManager
-        payment_header_dict = self.payment_manager.generate_payment_header(
-            user_id=self.config.user_id,
-            payment_instrument_id=self.config.payment_instrument_id,
-            payment_session_id=self.config.payment_session_id,
-            payment_required_request=payment_required_request,
-            network_preferences=self.config.network_preferences_config,
-            client_token=str(uuid.uuid4()),
-            payment_connector_id=self.config.payment_connector_id,
-            buyer_pays_gas_fees=self.config.buyer_pays_gas_fees,
-            permit2_allowance_limit=self.config.permit2_allowance_limit,
-        )
 
         logger.debug("Generated payment header: %s", list(payment_header_dict.keys()))
         return payment_header_dict

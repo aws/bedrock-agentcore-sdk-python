@@ -16,7 +16,15 @@ from botocore.exceptions import ClientError, ParamValidationError
 from bedrock_agentcore._utils.endpoints import DP_ENDPOINT_OVERRIDE
 from bedrock_agentcore._utils.user_agent import build_user_agent_suffix
 
-from ._validation import validate_permit2_allowance_limit
+from ._pre_sign import (
+    LOCATION_MPP,
+    LOCATION_X402_BODY,
+    LOCATION_X402_HEADER,
+    enforce_pre_sign_policy,
+    normalize_mpp_option,
+    normalize_x402_option,
+)
+from ._validation import PreSignPolicyRejected, validate_permit2_allowance_limit
 from .constants import MPP_AUTH_SCHEME, MPP_DEFAULT_VERSION
 from .mpp import (
     MppChallengeSelectionError,
@@ -1111,6 +1119,7 @@ class PaymentManager:
         payment_connector_id: Optional[str] = None,
         buyer_pays_gas_fees: Optional[bool] = None,
         permit2_allowance_limit: Optional[str] = None,
+        pre_sign_policy: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, str]:
         """Generate a payment header for 402 payment required request.
 
@@ -1153,6 +1162,11 @@ class PaymentManager:
                 Permit2 contract before signing. Supplying it for the "exact" scheme is
                 a validation error. Omit it (the default) to leave the cryptoX402 input
                 unchanged.
+            pre_sign_policy: Optional synchronous callback run after an option is selected
+                and before ProcessPayment. It receives the 402 narrowed to the selected
+                option plus a ``selectedPaymentOption`` dict (``payTo``, ``amount``,
+                ``asset``, ``network``, ...) and must return ``True`` exactly to allow
+                signing. Other options in the same 402 are not shown to the policy.
 
         Returns:
             Dictionary with header name and value. For x402: {"X-PAYMENT": "base64..."}
@@ -1161,6 +1175,7 @@ class PaymentManager:
 
         Raises:
             PaymentError: For validation or processing failures
+            PreSignPolicyRejected: If ``pre_sign_policy`` blocks the payment
             PaymentInstrumentNotFound: If instrument not found
             PaymentSessionNotFound: If session not found
             PaymentSessionExpired: If session has expired
@@ -1246,6 +1261,7 @@ class PaymentManager:
                         network_preferences=network_preferences,
                         client_token=client_token,
                         buyer_pays_gas_fees=buyer_pays_gas_fees,
+                        pre_sign_policy=pre_sign_policy,
                     )
                 except MppChallengeSelectionError as e:
                     # Only selection failures are recoverable. A failure after the
@@ -1270,6 +1286,23 @@ class PaymentManager:
             # Step 6: Validate instrument network and select matching accept
             selected_accept = self._select_accept_for_instrument_network(x402_payload, network, network_preferences)
             logger.debug("Selected accept for instrument network: %s", network)
+
+            # Evaluate the policy on the selected option.
+            x402_location = (
+                LOCATION_X402_HEADER
+                if any(
+                    isinstance(k, str) and k.lower() == "payment-required"
+                    for k in (payment_required_request.get("headers") or {})
+                )
+                else LOCATION_X402_BODY
+            )
+            enforce_pre_sign_policy(
+                pre_sign_policy,
+                payment_required_request,
+                x402_location,
+                selected_accept,
+                normalize_x402_option(selected_accept, x402_location, x402_version),
+            )
 
             # Step 7: Process payment
             logger.debug("Processing payment with type CRYPTO_X402")
@@ -1321,7 +1354,7 @@ class PaymentManager:
 
             return payment_header
 
-        except PaymentError:
+        except (PaymentError, PreSignPolicyRejected):
             logger.error("Payment header generation failed: %s", str(sys.exc_info()[1]))
             raise
         except Exception as e:
@@ -1399,6 +1432,7 @@ class PaymentManager:
         network_preferences: Optional[list[str]] = None,
         client_token: Optional[str] = None,
         buyer_pays_gas_fees: Optional[bool] = None,
+        pre_sign_policy: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> Dict[str, str]:
         """Generate an MPP Authorization header for a 402 payment required response.
 
@@ -1419,6 +1453,8 @@ class PaymentManager:
             buyer_pays_gas_fees: Authorizes charging blockchain network (gas) fees to the
                 buyer's wallet on top of the payment amount. Only sent when not None, so
                 omitting it preserves the service-side protocol default.
+            pre_sign_policy: Optional policy run on the selected challenge before
+                ProcessPayment. See ``generate_payment_header``.
 
         Returns:
             Dictionary with the ready-to-send Authorization header,
@@ -1452,6 +1488,14 @@ class PaymentManager:
             "Selected MPP challenge id=%s method=%s",
             selected_id,
             selected.get("method"),
+        )
+
+        enforce_pre_sign_policy(
+            pre_sign_policy,
+            payment_required_request,
+            LOCATION_MPP,
+            selected,
+            normalize_mpp_option(selected),
         )
 
         # Step 4: Process the payment. The raw header value is forwarded verbatim.

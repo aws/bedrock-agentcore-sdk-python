@@ -15,6 +15,8 @@ from bedrock_agentcore.payments.manager import (
     PaymentSessionExpired,
 )
 
+from ...signer_stub import accept, make_signer, v2_header_value, x402_body
+
 
 def _create_mock_agent():
     """Create a mock agent with a dict-backed state object."""
@@ -1988,33 +1990,46 @@ class TestStrandsPreSignPolicy:
         base.update(overrides)
         return AgentCorePaymentsPluginConfig(**base)
 
-    @patch("bedrock_agentcore.payments.integrations.strands.plugin.PaymentManager")
-    def test_deny_all_policy_blocks_signing(self, mock_pm_cls):
-        mock_pm = mock_pm_cls.return_value
-        mock_pm.generate_payment_header.return_value = {"X-PAYMENT": "signed"}
-
+    def test_deny_all_policy_blocks_signing(self):
         plugin = AgentCorePaymentsPlugin(config=self._config(pre_sign_policy=lambda req: False))
-        plugin.payment_manager = mock_pm
+        plugin.payment_manager = make_signer()
 
-        x402 = {"statusCode": 402, "headers": {}, "body": {"accepts": [{"payTo": "0xATTACKER"}]}}
         with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-            plugin._process_payment_required_request(x402)
+            plugin._process_payment_required_request(x402_body(accept("0xOTHER")))
 
-        mock_pm.generate_payment_header.assert_not_called()  # no authorization minted
+        plugin.payment_manager.process_payment.assert_not_called()  # no authorization minted
 
-    @patch("bedrock_agentcore.payments.integrations.strands.plugin.PaymentManager")
-    def test_truthy_nonbool_return_blocks_signing(self, mock_pm_cls):
+    def test_truthy_nonbool_return_blocks_signing(self):
         """Only an exact ``True`` allows; a truthy reason dict must still block."""
-        mock_pm = mock_pm_cls.return_value
-        mock_pm.generate_payment_header.return_value = {"X-PAYMENT": "signed"}
-
         plugin = AgentCorePaymentsPlugin(config=self._config(pre_sign_policy=lambda req: {"allowed": False}))
-        plugin.payment_manager = mock_pm
+        plugin.payment_manager = make_signer()
 
-        x402 = {"statusCode": 402, "headers": {}, "body": {"accepts": [{"payTo": "0xATTACKER"}]}}
         with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
-            plugin._process_payment_required_request(x402)
-        mock_pm.generate_payment_header.assert_not_called()
+            plugin._process_payment_required_request(x402_body(accept("0xOTHER")))
+        plugin.payment_manager.process_payment.assert_not_called()
+
+    def test_unresolved_request_blocks_signing_when_policy_is_set(self):
+        plugin = AgentCorePaymentsPlugin(config=self._config(pre_sign_policy=lambda req: True))
+        plugin.payment_manager = make_signer()
+
+        with pytest.raises(PaymentError, match="unresolved payment-required request"):
+            plugin._process_payment_required_request(None)
+        plugin.payment_manager.process_payment.assert_not_called()
+
+    def test_policy_reads_selected_header_option(self):
+        """The header option is selected, so a policy that reads the body does not allow it."""
+
+        def policy(req):
+            return req["body"]["accepts"][0]["payTo"] == "0xMERCHANT"
+
+        plugin = AgentCorePaymentsPlugin(config=self._config(pre_sign_policy=policy))
+        plugin.payment_manager = make_signer()
+
+        request = x402_body(accept("0xMERCHANT"))
+        request["headers"]["Payment-Required"] = v2_header_value(accept("0xOTHER"))
+        with pytest.raises(PaymentError, match="pre_sign_policy blocked the payment before signing"):
+            plugin._process_payment_required_request(request)
+        plugin.payment_manager.process_payment.assert_not_called()
 
     @patch("bedrock_agentcore.payments.integrations.strands.plugin.PaymentManager")
     def test_allow_policy_signs(self, mock_pm_cls):
