@@ -770,6 +770,54 @@ class TestIdentityClient:
                 userIdentifier={"userToken": user_token}, sessionUri=session_uri
             )
 
+    def test_complete_resource_token_auth_with_completion_code(self):
+        region = "us-west-2"
+
+        with patch("boto3.client") as mock_boto_client:
+            mock_cp_client = Mock()
+            mock_dp_client = Mock()
+            mock_boto_client.side_effect = [mock_cp_client, mock_dp_client]
+
+            identity_client = IdentityClient(region)
+
+            session_uri = "https://unit-test.com/session/321"
+            user_id = "test-user-321"
+            user_identifier = UserIdIdentifier(user_id=user_id)
+            completion_code = "completion-code-321"
+            expected_response = {}
+
+            mock_dp_client.complete_resource_token_auth.return_value = expected_response
+
+            result = identity_client.complete_resource_token_auth(
+                session_uri, user_identifier, completion_code=completion_code
+            )
+
+            assert result == expected_response
+            mock_dp_client.complete_resource_token_auth.assert_called_once_with(
+                userIdentifier={"userId": user_id},
+                sessionUri=session_uri,
+                completionCode=completion_code,
+            )
+
+    def test_complete_resource_token_auth_omits_absent_completion_code(self):
+        region = "us-west-2"
+
+        with patch("boto3.client") as mock_boto_client:
+            mock_cp_client = Mock()
+            mock_dp_client = Mock()
+            mock_boto_client.side_effect = [mock_cp_client, mock_dp_client]
+
+            identity_client = IdentityClient(region)
+
+            session_uri = "https://unit-test.com/session/654"
+            user_identifier = UserTokenIdentifier(user_token="user-unit-test-token")
+
+            mock_dp_client.complete_resource_token_auth.return_value = {}
+
+            identity_client.complete_resource_token_auth(session_uri, user_identifier)
+
+            assert "completionCode" not in mock_dp_client.complete_resource_token_auth.call_args.kwargs
+
     def test_complete_resource_token_auth_with_invalid_identifier(self):
         region = "us-west-2"
 

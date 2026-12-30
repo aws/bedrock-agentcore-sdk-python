@@ -182,9 +182,20 @@ class IdentityClient:
         return self.cp_client.get_workload_identity(name=name)
 
     def complete_resource_token_auth(
-        self, session_uri: str, user_identifier: Union[UserTokenIdentifier, UserIdIdentifier]
+        self,
+        session_uri: str,
+        user_identifier: Union[UserTokenIdentifier, UserIdIdentifier],
+        completion_code: Optional[str] = None,
     ):
-        """Confirms the user authentication session for obtaining OAuth2.0 tokens for a resource."""
+        """Confirms the user authentication session for obtaining OAuth2.0 tokens for a resource.
+
+        Args:
+            session_uri: The authentication session to complete.
+            user_identifier: The user the session belongs to.
+            completion_code: Single-use code appended to the authorization redirect. Passing it
+                back proves the caller received that redirect. Sensitive: never log or persist it.
+                Requires botocore >= 1.45.10, which added the member to the service model.
+        """
         self.logger.info("Completing 3LO OAuth2 flow...")
 
         user_identifier_value = {}
@@ -195,7 +206,11 @@ class IdentityClient:
         else:
             raise ValueError(f"Unexpected UserIdentifier: {user_identifier}")
 
-        return self.dp_client.complete_resource_token_auth(userIdentifier=user_identifier_value, sessionUri=session_uri)
+        kwargs = {"userIdentifier": user_identifier_value, "sessionUri": session_uri}
+        if completion_code is not None:
+            kwargs["completionCode"] = completion_code
+
+        return self.dp_client.complete_resource_token_auth(**kwargs)
 
     async def get_token(
         self,
