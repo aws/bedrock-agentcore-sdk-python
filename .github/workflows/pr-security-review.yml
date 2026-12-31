@@ -1,7 +1,7 @@
 name: Claude Security Review
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, labeled]
     branches:
       - main
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   call:
-    uses: aws/agentcore-devx-devtools/.github/workflows/reusable-pr-security-review.yml@51d084b0bf4585725bf370f31cd1e30c4dddfd93
+    uses: aws/agentcore-devx-devtools/.github/workflows/reusable-pr-security-review.yml@aab0dea311bb3aea2818fa7ca4fe00529694a63d
     with:
       runner: ubuntu
       pr_number: ${{ inputs.pr_number || format('{0}', github.event.pull_request.number) }}
