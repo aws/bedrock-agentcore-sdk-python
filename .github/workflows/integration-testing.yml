@@ -153,7 +153,7 @@ jobs:
           - group: tools
             path: tests_integ/tools
             timeout: 15
-            extra-deps: ""
+            extra-deps: "playwright"
             ignore: "--ignore=tests_integ/tools/test_browser_proxy.py"
     steps:
       - name: Fetch secrets from Secrets Manager

@@ -94,6 +94,9 @@ testpaths = [
     "tests"
 ]
 asyncio_mode = "auto"
+markers = [
+    "integration: needs AWS credentials and a live AgentCore Browser",
+]
 
 [tool.coverage.run]
 branch = true
@@ -162,6 +165,7 @@ dev = [
     "a2a-sdk[http-server]>=1.0.1,<2.0",
     "ag-ui-protocol>=0.1.10",
     "mcp-proxy-for-aws>=0.1.0",
+    "playwright>=1.62",
 ]
 
 [project.optional-dependencies]
@@ -171,6 +175,10 @@ ag-ui = ["ag-ui-protocol>=0.1.10"]
 strands-agents = [
     "strands-agents>=1.56.0",
     "mcp>=1.23.0,<2.0.0",
+]
+strands-agents-browser = [
+    "strands-agents>=1.56.0",
+    "playwright>=1.62",
 ]
 langgraph = [
     "langchain>=1.0.0",
