@@ -987,7 +987,7 @@ class MemoryClient:
         session_id: str,
         branch_name: Optional[str] = None,
         include_parent_branches: bool = False,
-        max_results: int = 100,
+        max_results: Optional[int] = 100,
     ) -> List[Dict[str, Any]]:
         """List events in a specific branch.
 
@@ -1003,7 +1003,7 @@ class MemoryClient:
             session_id: Session identifier
             branch_name: Branch name (None for main branch)
             include_parent_branches: Whether to include events from parent branches
-            max_results: Maximum events to return
+            max_results: Maximum matching events to return, or None for all pages
 
         Returns:
             List of events in the branch
@@ -1013,28 +1013,24 @@ class MemoryClient:
                 "memoryId": memory_id,
                 "actorId": actor_id,
                 "sessionId": session_id,
-                "maxResults": min(100, max_results),
             }
 
             # Only add filter when we have a specific branch name
             if branch_name:
                 params["filter"] = {"branch": {"name": branch_name, "includeParentBranches": include_parent_branches}}
 
-            response = self.gmdp_client.list_events(**params)
-            events = response.get("events", [])
-
-            # Handle pagination
-            next_token = response.get("nextToken")
-            while next_token and len(events) < max_results:
-                params["nextToken"] = next_token
-                params["maxResults"] = min(100, max_results - len(events))
+            events = []
+            while max_results is None or len(events) < max_results:
+                params["maxResults"] = 100 if max_results is None else min(100, max_results - len(events))
                 response = self.gmdp_client.list_events(**params)
-                events.extend(response.get("events", []))
-                next_token = response.get("nextToken")
-
-            # Filter for main branch if no branch specified
-            if not branch_name:
-                events = [e for e in events if not e.get("branch")]
+                page = response.get("events", [])
+                # The service returns all branches when no branch filter is supplied.
+                if not branch_name:
+                    page = [event for event in page if not event.get("branch")]
+                events.extend(page)
+                if not response.get("nextToken"):
+                    break
+                params["nextToken"] = response["nextToken"]
 
             logger.info("Retrieved %d events from branch '%s'", len(events), branch_name or "main")
             return events
@@ -1131,7 +1127,7 @@ class MemoryClient:
             session_id=session_id,
             branch_name=branch_name,
             include_parent_branches=include_parent,
-            max_results=100,
+            max_results=None,
         )
 
         messages = []
