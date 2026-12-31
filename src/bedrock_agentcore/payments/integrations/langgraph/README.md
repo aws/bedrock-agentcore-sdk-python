@@ -169,10 +169,8 @@ TRUSTED_RECIPIENTS = {"0xYourMerchantAddress"}
 
 
 def recipient_allowlist(payment_request: dict) -> bool:
-    # Handles x402 v1 dict bodies only; every other payment format is blocked.
-    body = payment_request.get("body")
-    accepts = body.get("accepts") if isinstance(body, dict) else None
-    return bool(accepts) and all(a.get("payTo") in TRUSTED_RECIPIENTS for a in accepts)
+    # Runs on the one option the SDK selected to sign, for x402 and MPP.
+    return payment_request["selectedPaymentOption"]["payTo"] in TRUSTED_RECIPIENTS
 
 
 config = AgentCorePaymentsConfig(
@@ -410,7 +408,7 @@ agent = create_agent(
 | `on_payment_error` | `Callable \| None` | `None` | Error callback for programmatic recovery. See Error Handler Callback. |
 | `max_error_retries` | `int` | `3` | Max times callback can return RETRY per tool call. 0 disables. |
 | `allow_unmarked_402_detection` | `bool` | `False` | Infer a 402 from raw tool output that has no `PAYMENT_REQUIRED:` marker. See [Unmarked 402 detection](#unmarked-402-detection). |
-| `pre_sign_policy` | `Callable \| None` | `None` | Synchronous callback that runs before every signature. Any return value other than `True` blocks the payment. |
+| `pre_sign_policy` | `Callable \| None` | `None` | Synchronous callback that runs after the SDK selects the option to sign and before signing. It receives that option as `selectedPaymentOption`. Any return value other than `True` blocks the payment. |
 
 ## Payment Tool Allowlist
 
