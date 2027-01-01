@@ -2174,7 +2174,7 @@ class TestBatchingFlush:
     def test__flush_messages_partial_failure_multiple_sessions_preserves_buffer(
         self, batching_session_manager, mock_memory_client
     ):
-        """Test that when one session fails, ALL messages remain in buffer.
+        """Test that when one session fails, only unsent sessions' messages remain in buffer.
 
         Note: Tests internal grouping logic by directly manipulating buffer.
         """
@@ -2202,9 +2202,9 @@ class TestBatchingFlush:
         with pytest.raises(SessionException, match="Failed to flush messages"):
             batching_session_manager._flush_messages()
 
-        # ALL messages should still be in buffer (even session A's which "succeeded")
-        # This is because buffer is only cleared after ALL succeed
-        assert batching_session_manager.pending_message_count() == 4
+        # Only session B's unsent messages should remain in buffer (session A already succeeded)
+        assert batching_session_manager.pending_message_count() == 2
+        assert [m.session_id for m in batching_session_manager._message_buffer] == ["session-B", "session-B"]
 
     def test_blob_messages_sent_batched(self, batching_session_manager, mock_memory_client):
         """Test that multiple blob messages are sent as batched."""
@@ -2544,6 +2544,124 @@ class TestBatchingFlush:
         assert len(sent_payloads[0]) == 5
         for item in sent_payloads[0]:
             assert "blob" in item
+
+    def test__flush_messages_splits_payload_at_event_item_limit(self, batching_session_manager, mock_memory_client):
+        """Test that flushing >100 buffered messages splits into events of at most 100 items in order."""
+        sent_calls = []
+
+        def track_create_event(**kwargs):
+            sent_calls.append(kwargs)
+            return {"eventId": f"event_{len(sent_calls)}"}
+
+        mock_memory_client.gmdp_client.create_event.side_effect = track_create_event
+
+        base_time = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        batching_session_manager._message_buffer = [
+            BufferedMessage(
+                "test-session-456",
+                [(f"msg_{i}", "user" if i % 2 == 0 else "assistant")],
+                False,
+                base_time + timedelta(seconds=i),
+            )
+            for i in range(250)
+        ]
+
+        results = batching_session_manager._flush_messages_only()
+
+        assert len(results) == 3
+        assert [len(call["payload"]) for call in sent_calls] == [100, 100, 50]
+        assert batching_session_manager.pending_message_count() == 0
+
+        # Verify message order across chunks
+        all_texts = [item["conversational"]["content"]["text"] for call in sent_calls for item in call["payload"]]
+        assert all_texts == [f"msg_{i}" for i in range(250)]
+
+        # Verify timestamps strictly increase across events
+        timestamps = [call["eventTimestamp"] for call in sent_calls]
+        assert timestamps[0] < timestamps[1] < timestamps[2]
+
+    def test__flush_messages_partial_chunk_failure_keeps_only_unsent(
+        self, batching_session_manager, mock_memory_client
+    ):
+        """Test that when a later chunk fails, only unsent messages remain in the buffer."""
+        call_count = 0
+
+        def fail_on_second_chunk(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}}, "CreateEvent")
+            return {"eventId": f"event_{call_count}"}
+
+        mock_memory_client.gmdp_client.create_event.side_effect = fail_on_second_chunk
+
+        base_time = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        batching_session_manager._message_buffer = [
+            BufferedMessage("test-session-456", [(f"msg_{i}", "user")], False, base_time + timedelta(seconds=i))
+            for i in range(150)
+        ]
+
+        with pytest.raises(SessionException, match="Failed to flush messages"):
+            batching_session_manager._flush_messages_only()
+
+        assert batching_session_manager.pending_message_count() == 50
+        remaining_texts = [m.messages[0][0] for m in batching_session_manager._message_buffer]
+        assert remaining_texts == [f"msg_{i}" for i in range(100, 150)]
+
+    def test_batch_size_100_recovers_after_a_failed_flush(self, mock_memory_client):
+        """Test that batch_size=100 recovers after a throttled flush and never exceeds 100 payload items."""
+        config = AgentCoreMemoryConfig(
+            memory_id="memory-123456",
+            session_id="sess-1",
+            actor_id="actor-1",
+            batch_size=100,
+        )
+        with (
+            patch(
+                "bedrock_agentcore.memory.integrations.strands.session_manager.MemoryClient",
+                return_value=mock_memory_client,
+            ),
+            patch("strands.session.repository_session_manager.RepositorySessionManager.__init__", return_value=None),
+        ):
+            sm = AgentCoreMemorySessionManager(config, region_name="us-west-2")
+
+        calls = []
+        stored_texts = []
+
+        def fake_create_event(**kw):
+            n = len(kw["payload"])
+            calls.append(n)
+            if len(calls) == 1:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}}, "CreateEvent")
+            if n > 100:
+                raise ClientError(
+                    {"Error": {"Code": "ValidationException", "Message": f"payload has {n} items, max 100"}},
+                    "CreateEvent",
+                )
+            for item in kw["payload"]:
+                payload_msg = json.loads(item["conversational"]["content"]["text"])
+                stored_texts.append(payload_msg["message"]["content"][0]["text"])
+            return {"event": {"eventId": f"e{len(calls)}"}}
+
+        sm.memory_client.gmdp_client.create_event = fake_create_event
+
+        for i in range(250):
+            msg = SessionMessage(
+                message={"role": "user" if i % 2 == 0 else "assistant", "content": [{"text": f"m{i}"}]},
+                message_id=i,
+                created_at="2026-01-01T00:00:00Z",
+            )
+            try:
+                sm.create_message("sess-1", "agent", msg)
+            except SessionException:
+                # Only the first throttled flush at i == 99 should fail
+                assert i == 99
+
+        sm.close()
+
+        assert sm.pending_message_count() == 0
+        assert all(n <= 100 for n in calls)
+        assert stored_texts == [f"m{i}" for i in range(250)]
 
 
 class TestBatchingBackwardsCompatibility:

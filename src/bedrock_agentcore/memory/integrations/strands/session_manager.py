@@ -1102,58 +1102,72 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
         if not messages_to_send:
             return []
 
-        # Group all messages by session_id, combining conversational and blob messages
-        # Structure: {session_id: {"payload": [...], "timestamp": latest_timestamp, "metadata": {...}}}
-        session_groups: dict[str, dict[str, Any]] = {}
+        # Group messages by session_id into chunks of at most MAX_EVENT_PAYLOAD_ITEMS payload items,
+        # without splitting a single BufferedMessage across events.
+        session_chunks: dict[str, list[dict[str, Any]]] = {}
 
-        for buffered_msg in messages_to_send:
-            sid = buffered_msg.session_id
-            if sid not in session_groups:
-                session_groups[sid] = {"payload": [], "timestamp": buffered_msg.timestamp, "metadata": {}}
-
+        for index, buffered_msg in enumerate(messages_to_send):
             if buffered_msg.is_blob:
-                for msg in buffered_msg.messages:
-                    session_groups[sid]["payload"].append({"blob": json.dumps(msg)})
+                msg_payload = [{"blob": json.dumps(msg)} for msg in buffered_msg.messages]
             else:
-                for text, role in buffered_msg.messages:
-                    session_groups[sid]["payload"].append(
-                        {"conversational": {"content": {"text": text}, "role": role.upper()}}
-                    )
+                msg_payload = [
+                    {"conversational": {"content": {"text": text}, "role": role.upper()}}
+                    for text, role in buffered_msg.messages
+                ]
 
-            # Use the latest timestamp for the combined event
-            if buffered_msg.timestamp > session_groups[sid]["timestamp"]:
-                session_groups[sid]["timestamp"] = buffered_msg.timestamp
-
-            # Merge metadata (later entries override earlier for same key)
-            if buffered_msg.metadata:
-                session_groups[sid]["metadata"].update(buffered_msg.metadata)
+            sid = buffered_msg.session_id
+            chunks = session_chunks.setdefault(sid, [])
+            if not chunks or (
+                chunks[-1]["payload"] and len(chunks[-1]["payload"]) + len(msg_payload) > MAX_EVENT_PAYLOAD_ITEMS
+            ):
+                chunks.append(
+                    {
+                        "payload": list(msg_payload),
+                        "timestamp": buffered_msg.timestamp,
+                        "metadata": dict(buffered_msg.metadata) if buffered_msg.metadata else {},
+                        "indices": [index],
+                    }
+                )
+            else:
+                chunk = chunks[-1]
+                chunk["payload"].extend(msg_payload)
+                if buffered_msg.timestamp > chunk["timestamp"]:
+                    chunk["timestamp"] = buffered_msg.timestamp
+                if buffered_msg.metadata:
+                    chunk["metadata"].update(buffered_msg.metadata)
+                chunk["indices"].append(index)
 
         results = []
+        sent_indices: set[int] = set()
         try:
-            # Send one create_event per session_id with all messages (conversational + blob)
-            for session_id, group in session_groups.items():
-                create_event_kwargs: dict[str, Any] = {
-                    "memoryId": self.config.memory_id,
-                    "actorId": self.config.actor_id,
-                    "sessionId": session_id,
-                    "payload": group["payload"],
-                    "eventTimestamp": group["timestamp"],
-                }
-                if group["metadata"]:
-                    create_event_kwargs["metadata"] = group["metadata"]
-                event = self.memory_client.gmdp_client.create_event(**create_event_kwargs)
-                results.append(event)
-                logger.debug(
-                    "Flushed batched event for session %s with %d messages: %s",
-                    session_id,
-                    len(group["payload"]),
-                    event.get("eventId"),
-                )
+            # Send create_event per session_id chunk with at most MAX_EVENT_PAYLOAD_ITEMS items
+            for session_id, chunks in session_chunks.items():
+                for chunk in chunks:
+                    create_event_kwargs: dict[str, Any] = {
+                        "memoryId": self.config.memory_id,
+                        "actorId": self.config.actor_id,
+                        "sessionId": session_id,
+                        "payload": chunk["payload"],
+                        "eventTimestamp": chunk["timestamp"],
+                    }
+                    if chunk["metadata"]:
+                        create_event_kwargs["metadata"] = chunk["metadata"]
+                    event = self.memory_client.gmdp_client.create_event(**create_event_kwargs)
+                    results.append(event)
+                    sent_indices.update(chunk["indices"])
+                    logger.debug(
+                        "Flushed batched event for session %s with %d messages: %s",
+                        session_id,
+                        len(chunk["payload"]),
+                        event.get("eventId"),
+                    )
 
         except Exception as e:
-            # Restore messages to buffer so they aren't lost
+            # Restore only unsent messages to buffer so they aren't lost or duplicated
             with self._message_lock:
-                self._message_buffer[:0] = messages_to_send
+                self._message_buffer[:0] = [
+                    msg for index, msg in enumerate(messages_to_send) if index not in sent_indices
+                ]
             logger.error("Failed to flush messages to AgentCore Memory: %s", e)
             raise SessionException(f"Failed to flush messages: {e}") from e
 
