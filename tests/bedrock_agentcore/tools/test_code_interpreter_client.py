@@ -1661,3 +1661,229 @@ class TestInstallPackagesAllowlist:
         client.data_plane_client.invoke_code_interpreter.return_value = {"stream": []}
         # Should not raise
         client.install_packages([pkg])
+
+
+class TestCodeInterpreterRetryAndConfig:
+    """Tests for InvokeCodeInterpreter retry disabling and boto_client_config."""
+
+    @staticmethod
+    def _make_real_session():
+        import boto3
+
+        return boto3.Session(
+            aws_access_key_id="test",
+            aws_secret_access_key="test",
+            region_name="us-west-2",
+        )
+
+    def test_invoke_not_retried_on_read_timeout_by_default(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        client = CodeInterpreter("us-west-2", session=self._make_real_session())
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+
+        attempts = 0
+
+        def fail_with_timeout(request):
+            nonlocal attempts
+            attempts += 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", side_effect=fail_with_timeout),
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.invoke("executeCommand", {"command": "sleep 25"})
+
+        assert attempts == 1
+        assert client.data_plane_client.meta.config.read_timeout == 300
+
+    def test_start_and_stop_session_still_retried_on_read_timeout(self):
+        from botocore.exceptions import ReadTimeoutError
+
+        client = CodeInterpreter("us-west-2", session=self._make_real_session())
+
+        start_attempts = 0
+
+        def fail_start(request):
+            nonlocal start_attempts
+            start_attempts += 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", side_effect=fail_start),
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.start()
+
+        assert start_attempts > 1
+
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+        stop_attempts = 0
+
+        def fail_stop(request):
+            nonlocal stop_attempts
+            stop_attempts += 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", side_effect=fail_stop),
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.stop()
+
+        assert stop_attempts > 1
+
+    def test_custom_read_timeout_via_boto_client_config(self):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        custom_config = Config(read_timeout=60, user_agent_extra="custom-app/1.0")
+        client = CodeInterpreter("us-west-2", session=self._make_real_session(), boto_client_config=custom_config)
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+
+        assert client.data_plane_client.meta.config.read_timeout == 60
+        assert "custom-app/1.0" in client.data_plane_client.meta.config.user_agent_extra
+        assert "bedrock-agentcore" in client.data_plane_client.meta.config.user_agent_extra
+
+        attempts = 0
+
+        def fail_with_timeout(request):
+            nonlocal attempts
+            attempts += 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", side_effect=fail_with_timeout),
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.invoke("executeCommand", {"command": "sleep 25"})
+
+        assert attempts == 1
+
+    def test_explicit_retries_in_boto_client_config_respected(self):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        custom_config = Config(retries={"total_max_attempts": 2, "mode": "standard"})
+        client = CodeInterpreter("us-west-2", session=self._make_real_session(), boto_client_config=custom_config)
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+
+        assert client.data_plane_client.meta.config.read_timeout == 300
+
+        attempts = 0
+
+        def fail_with_timeout(request):
+            nonlocal attempts
+            attempts += 1
+            raise ReadTimeoutError(endpoint_url="https://example.com")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", side_effect=fail_with_timeout),
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.invoke("executeCommand", {"command": "sleep 25"})
+
+        assert attempts == 2
+
+    @pytest.mark.parametrize("mode", ["legacy", "standard", "adaptive"])
+    def test_retry_mode_without_attempts_does_not_reenable_invoke_retries(self, mode):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        client = CodeInterpreter(
+            "us-west-2", session=self._make_real_session(), boto_client_config=Config(retries={"mode": mode})
+        )
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+
+        assert client.data_plane_client.meta.config.retries["mode"] == mode
+
+        with (
+            patch.object(
+                client.data_plane_client._endpoint.http_session,
+                "send",
+                side_effect=ReadTimeoutError(endpoint_url="https://example.com"),
+            ) as mock_send,
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ReadTimeoutError):
+                client.invoke("executeCommand", {"command": "sleep 25"})
+
+        assert mock_send.call_count == 1
+
+    @pytest.mark.parametrize("retries", [{}, {"mode": "legacy"}, {"mode": "standard"}])
+    def test_max_attempts_from_environment_does_not_reenable_invoke_retries(self, monkeypatch, retries):
+        from botocore.config import Config
+        from botocore.exceptions import ReadTimeoutError
+
+        monkeypatch.setenv("AWS_MAX_ATTEMPTS", "3")
+        config = Config(retries=dict(retries))
+
+        # The second client reuses the same Config, which must not be changed by the first one.
+        for _ in range(2):
+            client = CodeInterpreter("us-west-2", session=self._make_real_session(), boto_client_config=config)
+            client.identifier = "aws.codeinterpreter.v1"
+            client.session_id = "test-session-id"
+
+            assert client.data_plane_client.meta.config.retries["total_max_attempts"] == 3
+            assert config.retries == retries
+
+            with (
+                patch.object(
+                    client.data_plane_client._endpoint.http_session,
+                    "send",
+                    side_effect=ReadTimeoutError(endpoint_url="https://example.com"),
+                ) as mock_send,
+                patch("botocore.endpoint.time.sleep"),
+            ):
+                with pytest.raises(ReadTimeoutError):
+                    client.invoke("executeCommand", {"command": "sleep 25"})
+
+            assert mock_send.call_count == 1
+
+    @pytest.mark.parametrize(
+        "status_code, error_code, retried",
+        [(429, "ThrottlingException", True), (500, "InternalServerException", False)],
+    )
+    def test_invoke_only_retried_when_throttled(self, status_code, error_code, retried):
+        from botocore.exceptions import ClientError
+
+        client = CodeInterpreter("us-west-2", session=self._make_real_session())
+        client.identifier = "aws.codeinterpreter.v1"
+        client.session_id = "test-session-id"
+        response = MagicMock(status_code=status_code, headers={"x-amzn-errortype": error_code}, content=b"{}")
+
+        with (
+            patch.object(client.data_plane_client._endpoint.http_session, "send", return_value=response) as mock_send,
+            patch("botocore.endpoint.time.sleep"),
+        ):
+            with pytest.raises(ClientError) as exc_info:
+                client.invoke("executeCommand", {"command": "echo hi"})
+
+        assert exc_info.value.response["Error"]["Code"] == error_code
+        assert (mock_send.call_count > 1) is retried
+
+    @patch("bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter")
+    def test_code_session_forwards_boto_client_config(self, mock_ci_cls):
+        from botocore.config import Config
+
+        mock_ci = MagicMock()
+        mock_ci_cls.return_value = mock_ci
+        cfg = Config(read_timeout=45)
+
+        with code_session("us-west-2", boto_client_config=cfg):
+            pass
+
+        mock_ci_cls.assert_called_once_with("us-west-2", session=None, boto_client_config=cfg)
+        mock_ci.start.assert_called_once()
+        mock_ci.stop.assert_called_once()
